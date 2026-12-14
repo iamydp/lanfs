@@ -24,6 +24,7 @@ struct FidWriteInner {
     in_flight: Vec<InFlightWrite>,
     in_flight_bytes: usize,
     dirty: bool,
+    dirty_rev: u64,
     sticky_error: Option<RpcError>,
     space_tx: watch::Sender<u64>,
     space_rx: watch::Receiver<u64>,
@@ -42,6 +43,7 @@ impl FidWriteState {
                 in_flight: Vec::new(),
                 in_flight_bytes: 0,
                 dirty: false,
+                dirty_rev: 0,
                 sticky_error: None,
                 space_tx,
                 space_rx,
@@ -60,6 +62,7 @@ pub struct WriteTracker {
     total_in_flight: Arc<AtomicUsize>,
     has_any_state: AtomicBool,
     global_budget: Arc<Semaphore>,
+    global_limit: usize,
     per_file_limit: usize,
 }
 
@@ -75,14 +78,21 @@ impl WriteTracker {
     }
 
     pub fn with_limits(global_limit: usize, per_file_limit: usize) -> Self {
+        let global_limit = global_limit.max(1);
+        let per_file_limit = per_file_limit.max(1).min(global_limit);
         Self {
             states: DashMap::new(),
             next_id: AtomicU64::new(1),
             total_in_flight: Arc::new(AtomicUsize::new(0)),
             has_any_state: AtomicBool::new(false),
             global_budget: Arc::new(Semaphore::new(global_limit)),
+            global_limit,
             per_file_limit,
         }
+    }
+
+    pub fn max_chunk_len(&self) -> usize {
+        self.per_file_limit.min(self.global_limit)
     }
 
     fn state_for(&self, fid: u64) -> Arc<FidWriteState> {
@@ -172,12 +182,20 @@ impl WriteTracker {
         start: u64,
         len: usize,
     ) -> Result<WriteTicket, RpcError> {
+        // C1: Never block forever if `len` exceeds `global_limit` (or `per_file_limit`).
+        let permit_bytes = len.max(1);
+        if permit_bytes > self.global_limit || len > self.per_file_limit {
+            return Err(RpcError::Protocol(format!(
+                "async write len {len} exceeds write tracker limits (per_file={}, global={})",
+                self.per_file_limit, self.global_limit
+            )));
+        }
+
         let end = start.saturating_add(len as u64);
         let state = self.state_for(fid);
 
-        let permit_bytes = (len.max(1)).min(GLOBAL_INFLIGHT_WRITE_LIMIT) as u32;
         let permit = Arc::clone(&self.global_budget)
-            .acquire_many_owned(permit_bytes)
+            .acquire_many_owned(permit_bytes as u32)
             .await
             .map_err(|_| RpcError::Disconnected("write budget closed".into()))?;
 
@@ -207,10 +225,10 @@ impl WriteTracker {
                     rx.borrow_and_update();
                     WaitKind::Space(rx)
                 } else {
-                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let ticket_id = self.next_id.fetch_add(1, Ordering::Relaxed);
                     let (done_tx, done_rx) = watch::channel(false);
                     g.in_flight.push(InFlightWrite {
-                        id,
+                        id: ticket_id,
                         start,
                         end,
                         done_tx,
@@ -218,10 +236,11 @@ impl WriteTracker {
                     });
                     g.in_flight_bytes = g.in_flight_bytes.saturating_add(len);
                     g.dirty = true;
+                    g.dirty_rev = g.dirty_rev.wrapping_add(1);
                     self.total_in_flight.fetch_add(1, Ordering::AcqRel);
                     return Ok(WriteTicket {
                         fid,
-                        id,
+                        ticket_id,
                         len,
                         state: Arc::clone(&state),
                         total_in_flight: Arc::clone(&self.total_in_flight),
@@ -244,7 +263,58 @@ impl WriteTracker {
 
     pub fn mark_dirty(&self, fid: u64) {
         let state = self.state_for(fid);
-        state.inner.lock().dirty = true;
+        let mut g = state.inner.lock();
+        g.dirty = true;
+        g.dirty_rev = g.dirty_rev.wrapping_add(1);
+    }
+
+    /// Wait for all in-flight writes, take any sticky error, and if dirty return its `dirty_rev`
+    /// WITHOUT clearing `dirty` yet (caller clears via `clear_dirty_if_rev` ONLY after `Flush` succeeds).
+    pub async fn drain_for_flush_take_error(&self, fid: u64) -> Result<Option<u64>, RpcError> {
+        self.wait_all(fid).await;
+        let Some(state) = self.states.get(&fid).map(|s| Arc::clone(s.value())) else {
+            return Ok(None);
+        };
+        let mut g = state.inner.lock();
+        if let Some(err) = g.sticky_error.take() {
+            g.dirty = false;
+            return Err(err);
+        }
+        if g.dirty {
+            Ok(Some(g.dirty_rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Wait for all in-flight writes WITHOUT consuming `sticky_error` and WITHOUT clearing `dirty`
+    /// prematurely (caller clears via `clear_dirty_if_rev` ONLY after `Flush` succeeds).
+    pub async fn drain_for_flush_preserve_error(&self, fid: u64) -> Result<Option<u64>, RpcError> {
+        self.wait_all(fid).await;
+        let Some(state) = self.states.get(&fid).map(|s| Arc::clone(s.value())) else {
+            return Ok(None);
+        };
+        let g = state.inner.lock();
+        if let Some(ref err) = g.sticky_error {
+            return Err(err.clone());
+        }
+        if g.dirty {
+            Ok(Some(g.dirty_rev))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Clears `dirty` for `fid` ONLY if no newer writes have arrived (`dirty_rev == rev`)
+    /// and no writes are currently in flight.
+    pub fn clear_dirty_if_rev(&self, fid: u64, rev: u64) {
+        let Some(state) = self.states.get(&fid).map(|s| Arc::clone(s.value())) else {
+            return;
+        };
+        let mut g = state.inner.lock();
+        if g.dirty && g.dirty_rev == rev && g.in_flight.is_empty() {
+            g.dirty = false;
+        }
     }
 
     /// Wait for all in-flight writes, take and surface any sticky async write error,
@@ -354,7 +424,7 @@ impl WriteTracker {
 pub struct WriteTicket {
     #[allow(dead_code)]
     fid: u64,
-    id: u64,
+    ticket_id: u64,
     len: usize,
     state: Arc<FidWriteState>,
     total_in_flight: Arc<AtomicUsize>,
@@ -363,6 +433,10 @@ pub struct WriteTicket {
 }
 
 impl WriteTicket {
+    pub fn ticket_id(&self) -> u64 {
+        self.ticket_id
+    }
+
     pub fn finish(mut self, err: Option<RpcError>) {
         self.finish_inner(err);
         self.completed = true;
@@ -370,11 +444,15 @@ impl WriteTicket {
 
     fn finish_inner(&self, err: Option<RpcError>) {
         let mut g = self.state.inner.lock();
-        if let Some(pos) = g.in_flight.iter().position(|w| w.id == self.id) {
-            let removed = g.in_flight.swap_remove(pos);
-            let _ = removed.done_tx.send(true);
-            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
+        // C3: Only adjust accounting / sticky_error if this exact `ticket_id` is still active;
+        // a stale task finishing after `fail_all_on_disconnect` / `clear_all` MUST NOT corrupt
+        // a new session's in_flight_bytes or poison it with an obsolete error.
+        let Some(pos) = g.in_flight.iter().position(|w| w.id == self.ticket_id) else {
+            return;
+        };
+        let removed = g.in_flight.swap_remove(pos);
+        let _ = removed.done_tx.send(true);
+        self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
         g.in_flight_bytes = g.in_flight_bytes.saturating_sub(self.len);
         if let Some(e) = err {
             if g.sticky_error.is_none() {
@@ -466,5 +544,65 @@ mod tests {
         assert!(wt.drain_and_take_error(7).await.is_err());
         // After reporting once, cleared.
         assert!(!wt.drain_and_take_error(7).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn oversize_write_fails_fast_instead_of_hanging_c1() {
+        let wt = WriteTracker::with_limits(4 * 1024 * 1024, 1024 * 1024);
+        let err = tokio::time::timeout(
+            Duration::from_millis(500),
+            wt.begin_async_write(1, 0, 5 * 1024 * 1024),
+        )
+        .await
+        .expect("oversize begin_async_write must never hang")
+        .err()
+        .expect("oversize chunk must return Err");
+        assert!(matches!(err, RpcError::Protocol(_)), "unexpected err: {err}");
+
+        // Chunk > per_file_limit (even when idle) is also rejected cleanly
+        let err2 = wt
+            .begin_async_write(1, 0, 2 * 1024 * 1024)
+            .await
+            .err()
+            .expect("chunk > per_file_limit must fail fast");
+        assert!(matches!(err2, RpcError::Protocol(_)));
+    }
+
+    #[tokio::test]
+    async fn stale_ticket_cannot_corrupt_new_session_and_dirty_rev_guards_flush_c3_c8() {
+        let wt = WriteTracker::with_limits(1024 * 1024, 64 * 1024);
+        let old_ticket = wt.begin_async_write(9, 0, 16 * 1024).await.unwrap();
+        wt.fail_all_on_disconnect("old session lost");
+        // Consume old sticky error before new session writes
+        assert!(wt.take_sticky_error(9).is_some());
+
+        // New session starts a fresh write
+        let new_ticket = wt.begin_async_write(9, 0, 16 * 1024).await.unwrap();
+        assert_ne!(old_ticket.ticket_id(), new_ticket.ticket_id());
+
+        // Stale old_ticket finishes with an error -> MUST NOT decrement new_ticket's bytes or poison sticky_error!
+        old_ticket.finish(Some(RpcError::Disconnected("stale".into())));
+        {
+            let st = wt.states.get(&9).unwrap();
+            let g = st.inner.lock();
+            assert_eq!(g.in_flight.len(), 1);
+            assert_eq!(g.in_flight_bytes, 16 * 1024);
+            assert!(g.sticky_error.is_none());
+        }
+        new_ticket.finish(None);
+
+        // C8: drain_for_flush preserves dirty until clear_dirty_if_rev matches current dirty_rev
+        let rev1 = wt.drain_for_flush_take_error(9).await.unwrap().expect("dirty");
+        // Simulated concurrent newer write bumps dirty_rev
+        wt.mark_dirty(9);
+        // Old flush finishing with rev1 must NOT clear newer dirty state!
+        wt.clear_dirty_if_rev(9, rev1);
+        assert!(wt.has_pending_or_dirty(9));
+
+        // Second flush observes new rev2 and clears cleanly
+        let rev2 = wt.drain_for_flush_take_error(9).await.unwrap().expect("still dirty");
+        assert_ne!(rev1, rev2);
+        wt.clear_dirty_if_rev(9, rev2);
+        assert!(!wt.has_pending_or_dirty(9));
     }
 }

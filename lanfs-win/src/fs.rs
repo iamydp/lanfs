@@ -1062,7 +1062,9 @@ fn resolve_parent_or_err<'a>(client: &LanClient, win_path: &'a str) -> FspResult
 
 fn map_rpc_err(err: RpcError) -> FspError {
     match err {
-        RpcError::Disconnected(_) => FspError::NTSTATUS(STATUS_DEVICE_NOT_CONNECTED),
+        RpcError::Disconnected(_) | RpcError::Timeout(_) => {
+            FspError::NTSTATUS(STATUS_DEVICE_NOT_CONNECTED)
+        }
         RpcError::StaleEpoch => FspError::NTSTATUS(STATUS_FILE_INVALID),
         RpcError::Server(ep) => match ep.code {
             LanError::Ok => FspError::NTSTATUS(STATUS_SUCCESS),

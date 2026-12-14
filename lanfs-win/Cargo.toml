@@ -11,11 +11,15 @@ clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 lru = "0.12"
 parking_lot = "0.12"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 socket2 = "0.5"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+webpki-roots = "0.26"
 
 [target.'cfg(windows)'.dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -35,3 +39,7 @@ widestring = "1"
 
 [build-dependencies]
 winfsp = { version = "0.13", default-features = false, features = ["delayload"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+lanfs-server = { path = "../lanfs-server" }
+tempfile = "3"

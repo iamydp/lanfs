@@ -30,9 +30,12 @@ LanFS 采用 **Mode A（Linux 原生目录透明直通 + 内核 `fanotify` 实�
    - **内存 + 磁盘（`hybrid`）**：内存 LRU 配合本地有界原子磁盘缓存，远端修改时基于 `(server_epoch, fid, change_seq)` 自动精准失效。
 5. **断网不丢盘符、绝不卡死资源管理器**
    - 内置 1 秒心跳与请求超时断路器：拔掉网线或服务端重启时，客户端在 **≤ 3 秒** 内触发熔断，后续 I/O 在 **`< 1 ms`** 内快速返回错误，资源管理器绝不转圈假死，**盘符也始终保留在「此电脑」中**；网络恢复后后台每 `250 ms` 自动探测重连，约 `0.4 秒` 无感恢复读写。
-6. **WinXP 风格常驻托盘管理器（`lanfs-gui.exe`）**
-   - 纯原生 Win32 GDI 双缓冲绘制（体积仅 ~885 KB，零 WebView 依赖），自动跟随 Windows 系统深浅色模式切换（**WinXP Luna 经典浅色** / **Royale Noir 暗黑主题**）。
-   - 内置任务管理器风格实时网络吞吐与 IOPS/缓存命中率示波器、多目标独立子进程守护、一键探测服务端可用目录、开机静默自启。
+6. **公网 / Tailscale 弱网优化与 QUIC（TLS 1.3 + BBR）加密传输**
+   - 服务端同端口共存 **TCP** 与 **QUIC/UDP（强制 TLS 1.3 + 内置用户态 BBR）**，自动持久化生成 ECDSA P-256 证书并打印 SHA-256 指纹供客户端裸 IP 锁定，彻底免疫公网 TCP RST 干扰；3% 丢包下吞吐较默认 TCP CUBIC 提升 **6~7 倍**。
+   - 弱网配置（`Tailscale / 公网`）自动启用写入在途限流（`1 MiB/文件`）、自适应 LZ4 写压缩、单通道故障隔离重试、同 epoch 断线重连缓存保留与 3 次心跳超时容忍。
+7. **WinXP 风格常驻托盘管理器（`lanfs-gui.exe`）与 Linux 状态终端工具（`lanfs -status`）**
+   - Windows 端采用纯原生 Win32 GDI 双缓冲绘制（体积仅 ~1.1 MB，零 WebView 依赖），自动跟随系统深浅色切换（**WinXP Luna 浅色** / **Royale Noir 深色**），内置实时吞吐与 IOPS 示波器、目标探测与开机自启。
+   - Ubuntu 服务端附带轻量只读状态命令行工具 **`lanfs -status`**（支持 `-w` 动态刷新与 `--json`），通过本地 `/run/lanfs/admin.sock` 实时展示各挂载目标与客户端 IP 的连接协议、通道数、上下行带宽与 IOPS。
 
 ---
 
@@ -220,7 +223,7 @@ systemctl status lanfs-server.service --no-pager
 
 </details>
 
-> **提示**：若 Ubuntu 开启了 `ufw` 防火墙，请放行局域网 TCP `7700` 端口（例如 `sudo ufw allow from 192.168.0.0/16 to any port 7700 proto tcp`）。
+> **提示**：若 Ubuntu 开启了 `ufw` 防火墙，请放行 TCP `7700`（直连）及 UDP `7700`（若开启 QUIC 加密传输）。部署后可直接在终端运行 **`lanfs -status`** 或 **`lanfs -status -w`** 查看当前所有挂载项、连接客户端 IP、实时带宽与 IOPS。
 
 ---
 
@@ -274,6 +277,9 @@ systemctl status lanfs-server.service --no-pager
 | 字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `bind` | `"0.0.0.0:7700"` | 服务端 TCP 监听地址与端口（支持 IPv4 与 `[::]:7700` IPv6）。 |
+| `quic_enabled` | `false` | 设为 `true` 时同端口启用 QUIC/UDP（强制 TLS 1.3 + 内置 BBR 拥塞控制）。 |
+| `tls_cert` / `tls_key` | 可选 | QUIC TLS PEM 证书与私钥路径（不存在时自动原子生成持久化自签 ECDSA P-256 证书，日志与 `lanfs -status` 输出 SHA-256 指纹）。 |
+| `admin_socket` | `"/run/lanfs/admin.sock"` | 本地只读状态 Unix Socket 路径（供 `lanfs -status` 查询，设为 `""` 禁用）；可配 `admin_socket_mode`（默认 `"0660"`）与 `admin_socket_group`（如 `"adm"`）。 |
 | `token` | 必填或免密 | 预共享访问令牌；客户端配置相同令牌方可探测与挂载。 |
 | `allow_unauthenticated` | `false` | 设为 `true` 且 `token` 为 `""` 时允许内网无令牌直连。 |
 | `io_threads` | `16` | 阻塞磁盘 I/O 工作线程数，用于高并发 `pread` / `pwrite`。 |
@@ -330,6 +336,9 @@ winget install WinFsp.WinFsp
 
 # 0 缓存大文件直通模式挂载 hdd 到 W:
 .\lanfs-win.exe --server 192.168.0.250:7700 --target hdd --mount W: --cache-mode none --data-conns 6
+
+# 公网 / Tailscale 弱网 + QUIC (TLS 1.3 + BBR) 证书指纹锁定挂载
+.\lanfs-win.exe --server 100.64.0.10:7700 --target desktop --mount X: --network-profile wan --transport quic --tls-fingerprint "<SHA-256>" --timeout-ms 12000 --data-conns 4
 ```
 
 ---

@@ -1,4 +1,4 @@
-use lanfs_proto::validate_target_name;
+use lanfs_proto::{parse_sha256_fingerprint, validate_target_name};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -114,6 +114,90 @@ impl CacheMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
+pub enum NetworkProfile {
+    /// Local gigabit/2.5G LAN: 3s fast-fail, 8 MiB write pipeline.
+    #[default]
+    Lan,
+    /// Tailscale / WAN / lossy link: 1 MiB write pacing, 2 MiB read-ahead, LZ4 writes, 3-miss heartbeat.
+    Wan,
+}
+
+impl NetworkProfile {
+    pub const ALL: [Self; 2] = [Self::Lan, Self::Wan];
+
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Wan => "wan",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Lan => "局域网",
+            Self::Wan => "Tailscale / 公网",
+        }
+    }
+
+    pub fn from_combo_idx(idx: isize) -> Self {
+        match idx {
+            1 => Self::Wan,
+            _ => Self::Lan,
+        }
+    }
+
+    pub fn to_combo_idx(self) -> usize {
+        match self {
+            Self::Lan => 0,
+            Self::Wan => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum TransportMode {
+    /// Plain TCP multi-stream (best for trusted LAN or inside Tailscale/WireGuard).
+    #[default]
+    Tcp,
+    /// QUIC over UDP with mandatory TLS 1.3 encryption + built-in BBR congestion control (public WAN).
+    Quic,
+}
+
+impl TransportMode {
+    pub const ALL: [Self; 2] = [Self::Tcp, Self::Quic];
+
+    pub fn as_cli_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Quic => "quic",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP（直连）",
+            Self::Quic => "QUIC（TLS 1.3 + BBR）",
+        }
+    }
+
+    pub fn from_combo_idx(idx: isize) -> Self {
+        match idx {
+            1 => Self::Quic,
+            _ => Self::Tcp,
+        }
+    }
+
+    pub fn to_combo_idx(self) -> usize {
+        match self {
+            Self::Tcp => 0,
+            Self::Quic => 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum WriteMode {
     /// Pipeline writes asynchronously and flush/ACK on Close/Flush.
     #[default]
@@ -141,6 +225,8 @@ impl WriteMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MountDefaults {
+    pub network_profile: NetworkProfile,
+    pub transport: TransportMode,
     pub timeout_ms: u64,
     pub data_conns: usize,
     pub cache_mode: CacheMode,
@@ -155,6 +241,8 @@ pub struct MountDefaults {
 impl Default for MountDefaults {
     fn default() -> Self {
         Self {
+            network_profile: NetworkProfile::Lan,
+            transport: TransportMode::Tcp,
             timeout_ms: 3000,
             data_conns: 6,
             cache_mode: CacheMode::Ram,
@@ -203,6 +291,10 @@ pub struct MountProfile {
     pub mount: String,
     pub token: String,
     pub auto_mount: bool,
+    pub network_profile: NetworkProfile,
+    pub transport: TransportMode,
+    pub tls_fingerprint: String,
+    pub tls_insecure: bool,
     pub timeout_ms: u64,
     pub data_conns: usize,
     pub cache_mode: CacheMode,
@@ -225,6 +317,10 @@ impl Default for MountProfile {
             mount: "X:".to_string(),
             token: String::new(),
             auto_mount: false,
+            network_profile: d.network_profile,
+            transport: d.transport,
+            tls_fingerprint: String::new(),
+            tls_insecure: false,
             timeout_ms: d.timeout_ms,
             data_conns: d.data_conns,
             cache_mode: d.cache_mode,
@@ -241,6 +337,8 @@ impl Default for MountProfile {
 impl MountProfile {
     pub fn from_defaults(defaults: &MountDefaults) -> Self {
         Self {
+            network_profile: defaults.network_profile,
+            transport: defaults.transport,
             timeout_ms: defaults.timeout_ms,
             data_conns: defaults.data_conns,
             cache_mode: defaults.cache_mode,
@@ -261,6 +359,12 @@ impl MountProfile {
         self.target = strip_control_chars(&self.target).trim().to_string();
         self.mount = normalize_drive_letter(&self.mount);
         self.token = strip_control_chars(&self.token);
+        self.tls_fingerprint = strip_control_chars(&self.tls_fingerprint).trim().to_string();
+        // G1: Enforce canonical TLS invariant: pinned fingerprint ALWAYS clears `tls_insecure`
+        // (and TCP never keeps `tls_insecure`).
+        if self.transport == TransportMode::Tcp || !self.tls_fingerprint.is_empty() {
+            self.tls_insecure = false;
+        }
         self.cache_dir = strip_control_chars(&self.cache_dir).trim().to_string();
         self.timeout_ms = self.timeout_ms.clamp(200, 60_000);
         self.data_conns = self.data_conns.clamp(1, 32);
@@ -330,10 +434,15 @@ impl MountProfile {
         })?;
         validate_drive_letter(&self.mount)?;
         validate_no_control(&self.token, "访问令牌")?;
+        validate_no_control(&self.tls_fingerprint, "证书指纹")?;
         validate_no_control(&self.cache_dir, "磁盘缓存目录")?;
+        if self.transport == TransportMode::Quic && !self.tls_fingerprint.trim().is_empty() {
+            parse_sha256_fingerprint(&self.tls_fingerprint)
+                .map_err(|e| format!("QUIC 证书指纹无效：{e}"))?;
+        }
         if self.cache_mode == CacheMode::Hybrid {
             if self.disk_cache_mb == 0 {
-                return Err("混合缓存模式下，磁盘缓存大小必须大于 0 MB".to_string());
+                return Err("混合缓存模式下，磁盘缓存上限必须大于 0 MB".to_string());
             }
             if self.cache_dir.trim().is_empty() {
                 return Err("混合缓存模式下，请指定有效的本地磁盘缓存目录".to_string());
@@ -355,6 +464,18 @@ impl MountProfile {
         }
         if !self.token.is_empty() {
             args.push(format!("--token={}", self.token));
+        }
+        args.push(format!(
+            "--network-profile={}",
+            self.network_profile.as_cli_str()
+        ));
+        args.push(format!("--transport={}", self.transport.as_cli_str()));
+        if self.transport == TransportMode::Quic {
+            if !self.tls_fingerprint.trim().is_empty() {
+                args.push(format!("--tls-fingerprint={}", self.tls_fingerprint.trim()));
+            } else if self.tls_insecure {
+                args.push("--tls-insecure".to_string());
+            }
         }
         args.push(format!("--data-conns={}", self.data_conns.clamp(1, 32)));
         args.push(format!("--cache-mode={}", self.cache_mode.as_cli_str()));
@@ -434,6 +555,10 @@ impl Default for ClientConfig {
                     mount: "X:".to_string(),
                     token: String::new(),
                     auto_mount: true,
+                    network_profile: NetworkProfile::Lan,
+                    transport: TransportMode::Tcp,
+                    tls_fingerprint: String::new(),
+                    tls_insecure: false,
                     timeout_ms: d.timeout_ms,
                     data_conns: d.data_conns,
                     cache_mode: d.cache_mode,
@@ -452,6 +577,10 @@ impl Default for ClientConfig {
                     mount: "W:".to_string(),
                     token: String::new(),
                     auto_mount: false,
+                    network_profile: NetworkProfile::Lan,
+                    transport: TransportMode::Tcp,
+                    tls_fingerprint: String::new(),
+                    tls_insecure: false,
                     timeout_ms: d.timeout_ms,
                     data_conns: d.data_conns,
                     cache_mode: CacheMode::None,
@@ -606,13 +735,18 @@ impl ClientConfig {
 
     pub fn find_lanfs_win_exe(&self) -> Result<PathBuf, String> {
         let trusted_dirs = trusted_lanfs_install_dirs();
+        let mut sibling_err: Option<String> = None;
 
-        // 1. Always prefer the sibling `lanfs-win.exe` next to `lanfs-gui.exe` first.
+        // 1. Always prefer the sibling `lanfs-win.exe` next to `lanfs-gui.exe` first,
+        //    strictly routed through `validate_trusted_lanfs_win_path` (G4).
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let sibling = dir.join("lanfs-win.exe");
                 if sibling.is_file() {
-                    return Ok(sibling);
+                    match validate_trusted_lanfs_win_path(&sibling, &trusted_dirs) {
+                        Ok(canon) => return Ok(canon),
+                        Err(e) => sibling_err = Some(e),
+                    }
                 }
             }
         }
@@ -622,16 +756,20 @@ impl ClientConfig {
         //    arbitrary command execution via tampered `config.json` on `--minimized` autostart).
         if !self.lanfs_win_path.trim().is_empty() {
             let candidate = PathBuf::from(self.lanfs_win_path.trim());
-            validate_trusted_lanfs_win_path(&candidate, &trusted_dirs)?;
-            return Ok(candidate);
+            return validate_trusted_lanfs_win_path(&candidate, &trusted_dirs);
         }
 
-        // 3. Trusted fallback install locations under `%LOCALAPPDATA%`.
+        // 3. Trusted fallback install locations under `%LOCALAPPDATA%` (also validated & canonicalized).
         for dir in &trusted_dirs {
             let c = dir.join("lanfs-win.exe");
             if c.is_file() {
-                return Ok(c);
+                if let Ok(canon) = validate_trusted_lanfs_win_path(&c, &trusted_dirs) {
+                    return Ok(canon);
+                }
             }
+        }
+        if let Some(e) = sibling_err {
+            return Err(e);
         }
         Err("未找到受信任的 lanfs-win.exe（请确认其位于 lanfs-gui.exe 同目录或 %LOCALAPPDATA%\\LanFS\\）".to_string())
     }
@@ -661,14 +799,25 @@ fn trusted_lanfs_install_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Ensures an explicit `lanfs_win_path` points strictly to `lanfs-win.exe` inside one of the
-/// trusted installation directories (no relative paths, no UNC paths, no arbitrary executables).
+fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with(r"\\?\UNC\")
+        || raw.starts_with(r"\\?\unc\")
+        || raw.starts_with("//?/UNC/")
+        || raw.starts_with("//?/unc/")
+        || ((raw.starts_with(r"\\") || raw.starts_with("//"))
+            && !raw.starts_with(r"\\?\")
+            && !raw.starts_with("//?/"))
+}
+
+/// Ensures any candidate `lanfs-win.exe` path points strictly to a canonical `lanfs-win.exe`
+/// inside one of the trusted installation directories (no relative paths, no UNC paths,
+/// no symlinks redirecting to arbitrary executables). Returns the canonicalized `PathBuf`.
 pub fn validate_trusted_lanfs_win_path(
     candidate: &Path,
     trusted_dirs: &[PathBuf],
-) -> Result<(), String> {
-    let raw = candidate.to_string_lossy();
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
+) -> Result<PathBuf, String> {
+    if is_unc_path(candidate) {
         return Err("安全策略拒绝从网络共享 (UNC) 路径启动 lanfs-win.exe".to_string());
     }
     if !candidate.is_absolute() {
@@ -688,13 +837,26 @@ pub fn validate_trusted_lanfs_win_path(
     }
     let canon_file = fs::canonicalize(candidate)
         .map_err(|e| format!("无法解析 lanfs-win.exe 路径: {e}"))?;
+    if is_unc_path(&canon_file) {
+        return Err("安全策略拒绝从网络共享 (UNC) 路径启动 lanfs-win.exe".to_string());
+    }
+    let canon_fname = canon_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !canon_fname.eq_ignore_ascii_case("lanfs-win.exe") {
+        return Err(format!(
+            "安全策略拒绝执行重定向到非 lanfs-win.exe 的路径: {canon_fname}"
+        ));
+    }
     let Some(canon_parent) = canon_file.parent() else {
         return Err("无效的可执行文件父目录".to_string());
     };
     let in_trusted = trusted_dirs.iter().any(|dir| {
-        fs::canonicalize(dir)
-            .map(|cdir| cdir == canon_parent)
-            .unwrap_or(false)
+        !is_unc_path(dir)
+            && fs::canonicalize(dir)
+                .map(|cdir| !is_unc_path(&cdir) && cdir == canon_parent)
+                .unwrap_or(false)
     });
     if !in_trusted {
         return Err(
@@ -702,7 +864,7 @@ pub fn validate_trusted_lanfs_win_path(
                 .to_string(),
         );
     }
-    Ok(())
+    Ok(canon_file)
 }
 
 pub fn normalize_drive_letter(raw: &str) -> String {
@@ -744,11 +906,34 @@ pub fn validate_server_addr(raw: &str) -> Result<(), String> {
         let Some(idx) = rest.find("]:") else {
             return Err("IPv6 服务端地址格式应为 [addr]:port".to_string());
         };
-        (&rest[..idx], &rest[idx + 2..])
+        let h = &rest[..idx];
+        let p = &rest[idx + 2..];
+        // G5: Bracketed host MUST be a valid IPv6 literal (optional %scope_id).
+        let (ip_part, scope_opt) = match h.split_once('%') {
+            Some((ip, sc)) => (ip, Some(sc)),
+            None => (h, None),
+        };
+        if ip_part.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("方括号内必须为有效的 IPv6 地址（例如 [::1]:7700）".to_string());
+        }
+        if let Some(scope) = scope_opt {
+            if scope.is_empty()
+                || !scope
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            {
+                return Err("IPv6 区域标识 (%zone) 无效".to_string());
+            }
+        }
+        (h, p)
     } else {
         let Some((h, p)) = s.rsplit_once(':') else {
             return Err("服务端地址格式应为 IP:端口（例如 192.168.0.250:7700）".to_string());
         };
+        // G5: Reject unbracketed IPv6 (`::1:7700`) and stray brackets.
+        if h.contains(':') || h.contains('[') || h.contains(']') {
+            return Err("IPv6 服务端地址必须使用方括号包裹，例如 [::1]:7700".to_string());
+        }
         (h, p)
     };
     if host.is_empty() || host.starts_with('-') {
@@ -921,7 +1106,19 @@ mod tests {
     #[test]
     fn validation_rejects_bad_inputs() {
         assert!(validate_server_addr("192.168.0.250:7700").is_ok());
+        assert!(validate_server_addr("files.example.com:7700").is_ok());
         assert!(validate_server_addr("[::1]:7700").is_ok());
+        assert!(validate_server_addr("[fe80::1%12]:7700").is_ok());
+        assert!(validate_server_addr("::1:7700").is_err(), "unbracketed IPv6 must be rejected (G5)");
+        assert!(
+            validate_server_addr("[example.com]:7700").is_err(),
+            "bracketed non-IPv6 hostname must be rejected (G5)"
+        );
+        assert!(
+            validate_server_addr("[192.168.0.250]:7700").is_err(),
+            "bracketed IPv4 must be rejected (G5)"
+        );
+        assert!(validate_server_addr("[fe80::1%]:7700").is_err());
         assert!(validate_server_addr("192.168.0.250:0").is_err());
         assert!(validate_server_addr("192.168.0.250 7700").is_err());
         assert!(validate_server_addr("-evil:7700").is_err());
@@ -959,7 +1156,8 @@ mod tests {
         fs::write(&evil_name, b"stub").unwrap();
         fs::write(&evil_dir, b"stub").unwrap();
 
-        assert!(validate_trusted_lanfs_win_path(&good_bin, &[trusted.clone()]).is_ok());
+        let canon = validate_trusted_lanfs_win_path(&good_bin, &[trusted.clone()]).unwrap();
+        assert_eq!(canon, fs::canonicalize(&good_bin).unwrap());
         assert!(validate_trusted_lanfs_win_path(&evil_name, &[trusted.clone()]).is_err());
         assert!(validate_trusted_lanfs_win_path(&evil_dir, &[trusted.clone()]).is_err());
         assert!(validate_trusted_lanfs_win_path(Path::new(r"\\evil\share\lanfs-win.exe"), &[trusted]).is_err());
@@ -989,5 +1187,91 @@ mod tests {
         let loaded = ClientConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded, cfg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wan_quic_profile_validation_cli_args_and_legacy_json() {
+        // Legacy JSON missing network_profile / transport / tls_fingerprint / tls_insecure
+        // must deserialize cleanly with Lan + Tcp defaults.
+        let legacy_json = r#"{
+            "mounts": [{
+                "id": "legacy",
+                "name": "Legacy",
+                "server": "192.168.0.250:7700",
+                "target": "desktop",
+                "mount": "X:"
+            }]
+        }"#;
+        let legacy: ClientConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.mounts[0].network_profile, NetworkProfile::Lan);
+        assert_eq!(legacy.mounts[0].transport, TransportMode::Tcp);
+        assert!(legacy.mounts[0].tls_fingerprint.is_empty());
+        assert!(!legacy.mounts[0].tls_insecure);
+
+        // QUIC + WAN profile with valid SHA-256 fingerprint
+        let fp = lanfs_proto::format_sha256_fingerprint(&[0xAB; 32]);
+        let mut p = MountProfile::default();
+        p.name = "Public QUIC".into();
+        p.server = "100.64.0.10:7700".into();
+        p.network_profile = NetworkProfile::Wan;
+        p.transport = TransportMode::Quic;
+        p.tls_fingerprint = fp.clone();
+        p.tls_insecure = true; // fingerprint takes precedence over tls_insecure
+        p.timeout_ms = 12_000;
+        p.data_conns = 4;
+
+        let args = p.build_lanfs_win_args(500).unwrap();
+        assert!(args.iter().any(|a| a == "--network-profile=wan"));
+        assert!(args.iter().any(|a| a == "--transport=quic"));
+        assert!(args.iter().any(|a| a == &format!("--tls-fingerprint={fp}")));
+        assert!(!args.iter().any(|a| a == "--tls-insecure"));
+
+        // Invalid fingerprint rejected in QUIC mode
+        p.tls_fingerprint = "not-a-valid-fingerprint".into();
+        assert!(p.validate().is_err());
+
+        // Empty fingerprint + tls_insecure emits --tls-insecure
+        p.tls_fingerprint.clear();
+        let args_insec = p.build_lanfs_win_args(500).unwrap();
+        assert!(args_insec.iter().any(|a| a == "--tls-insecure"));
+
+        // Switching to TCP strips tls_insecure on sanitize and never emits QUIC TLS flags
+        p.transport = TransportMode::Tcp;
+        p.sanitize();
+        assert!(!p.tls_insecure);
+        let args_tcp = p.build_lanfs_win_args(500).unwrap();
+        assert!(args_tcp.iter().any(|a| a == "--transport=tcp"));
+        assert!(!args_tcp.iter().any(|a| a.starts_with("--tls-")));
+    }
+
+    #[test]
+    fn sanitize_enforces_pinned_fingerprint_clears_tls_insecure_g1() {
+        let fp = lanfs_proto::format_sha256_fingerprint(&[0xCD; 32]);
+        let mut p = MountProfile::default();
+        p.name = "Pinned QUIC".into();
+        p.server = "203.0.113.10:7700".into();
+        p.transport = TransportMode::Quic;
+        p.tls_fingerprint = format!("  {fp}  ");
+        p.tls_insecure = true;
+
+        p.sanitize();
+        assert_eq!(p.tls_fingerprint, fp);
+        assert!(
+            !p.tls_insecure,
+            "G1: pinned tls_fingerprint must clear tls_insecure during sanitize()"
+        );
+
+        let args = p.build_lanfs_win_args(500).unwrap();
+        assert!(args.iter().any(|a| a == &format!("--tls-fingerprint={fp}")));
+        assert!(!args.iter().any(|a| a == "--tls-insecure"));
+
+        // Empty fingerprint in QUIC mode preserves explicit tls_insecure = true
+        let mut p2 = MountProfile::default();
+        p2.name = "Insecure Test QUIC".into();
+        p2.transport = TransportMode::Quic;
+        p2.tls_fingerprint.clear();
+        p2.tls_insecure = true;
+        p2.sanitize();
+        assert!(p2.tls_insecure);
     }
 }

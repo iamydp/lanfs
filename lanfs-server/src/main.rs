@@ -11,7 +11,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
 
     use clap::{Parser, ValueEnum};
-    use lanfs_server::{JsonServerConfig, LanFsServer, ServerConfig, SyncMode, WatcherMode};
+    use lanfs_server::{
+        JsonServerConfig, LanFsServer, ServerConfig, SyncMode, WatcherMode, DEFAULT_ADMIN_SOCKET,
+    };
     use tracing::info;
     use tracing_subscriber::EnvFilter;
 
@@ -68,6 +70,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[arg(long)]
         bind: Option<String>,
 
+        /// Enable QUIC (UDP + TLS 1.3 + built-in BBR) listener alongside TCP
+        #[arg(long, default_value_t = false)]
+        quic: bool,
+
+        /// Optional QUIC UDP bind address (host:port); defaults to --bind when --quic is enabled
+        #[arg(long)]
+        quic_bind: Option<String>,
+
+        /// PEM TLS certificate file path for QUIC (auto-generated if path does not yet exist)
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+
+        /// PEM TLS private key file path for QUIC (auto-generated if path does not yet exist)
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+
+        /// Local Unix domain socket path for read-only `lanfs -status` queries
+        #[arg(long, conflicts_with = "no_admin_socket")]
+        admin_socket: Option<PathBuf>,
+
+        /// Disable the local Unix domain admin status socket
+        #[arg(long, default_value_t = false)]
+        no_admin_socket: bool,
+
+        /// Octal file mode for admin socket (e.g. 0660)
+        #[arg(long)]
+        admin_socket_mode: Option<String>,
+
+        /// Unix group name or numeric GID for admin socket (e.g. adm)
+        #[arg(long)]
+        admin_socket_group: Option<String>,
+
         /// Optional pre-shared authentication token; overrides config file if specified
         #[arg(long)]
         token: Option<String>,
@@ -104,8 +138,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args = Args::parse();
 
+    let mut admin_explicitly_disabled = false;
     let mut cfg = if let Some(ref cfg_path) = args.config {
         let json_cfg = JsonServerConfig::load_file(cfg_path)?;
+        if matches!(json_cfg.admin_socket.as_deref().map(str::trim), Some("")) {
+            admin_explicitly_disabled = true;
+        }
         ServerConfig::from_json(json_cfg)?
     } else if let Some(root) = args.root {
         ServerConfig {
@@ -116,9 +154,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("either --config <path> or --root <dir> must be specified".into());
     };
 
+    // Enable the default `/run/lanfs/admin.sock` when running as the CLI daemon unless disabled.
+    if args.no_admin_socket {
+        cfg.admin_socket = None;
+        cfg.admin_socket_optional = false;
+    } else if let Some(sock) = args.admin_socket {
+        cfg.admin_socket = if sock.as_os_str().is_empty() {
+            None
+        } else {
+            Some(sock)
+        };
+        cfg.admin_socket_optional = false;
+    } else if cfg.admin_socket.is_none() && !admin_explicitly_disabled {
+        cfg.admin_socket = Some(PathBuf::from(DEFAULT_ADMIN_SOCKET));
+        // A6: Implicit default `/run/lanfs/admin.sock` gracefully disables when non-root cannot write `/run/lanfs`.
+        cfg.admin_socket_optional = true;
+    }
+    if let Some(mode_str) = args.admin_socket_mode {
+        // A20: Validated in LanFsServer::start only if admin_socket remains enabled.
+        cfg.admin_socket_mode_raw = Some(mode_str);
+    }
+    if let Some(grp) = args.admin_socket_group {
+        let trimmed = grp.trim();
+        cfg.admin_socket_group = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
     // Explicitly provided CLI flags override JSON config values
     if let Some(bind) = args.bind {
         cfg.bind = bind;
+    }
+    if args.quic {
+        cfg.quic_enabled = true;
+    }
+    if let Some(qb) = args.quic_bind {
+        let trimmed = qb.trim();
+        if !trimmed.is_empty() {
+            cfg.quic_enabled = true;
+            cfg.quic_bind = Some(trimmed.to_string());
+        } else {
+            cfg.quic_bind = None;
+        }
+    }
+    if let Some(cert) = args.tls_cert {
+        cfg.tls_cert = Some(cert);
+    }
+    if let Some(key) = args.tls_key {
+        cfg.tls_key = Some(key);
     }
     if let Some(token) = args.token {
         cfg.token = if token.is_empty() { None } else { Some(token) };

@@ -1,6 +1,13 @@
 {
   "_comment": "LanFS Server Configuration (Mode A: transparent native Linux directory exports). Deploy to /etc/lanfs/config.json (chmod 0640 root:root) and run: lanfs-server --config /etc/lanfs/config.json. Set a strong random 'token' (recommended) OR explicitly set 'allow_unauthenticated': true with 'token': '' for trusted private LANs; non-loopback binds refuse empty/placeholder tokens by default.",
   "bind": "0.0.0.0:7700",
+  "quic_enabled": true,
+  "quic_bind": "",
+  "tls_cert": "/etc/lanfs/cert.pem",
+  "tls_key": "/etc/lanfs/key.pem",
+  "admin_socket": "/run/lanfs/admin.sock",
+  "admin_socket_mode": "0660",
+  "admin_socket_group": "adm",
   "token": "REPLACE_WITH_STRONG_RANDOM_TOKEN",
   "allow_unauthenticated": false,
   "io_threads": 16,

@@ -4,6 +4,7 @@ pub mod config;
 pub mod disk_cache;
 pub mod meta;
 pub mod net;
+pub mod quic;
 pub mod stats;
 pub mod write_tracker;
 

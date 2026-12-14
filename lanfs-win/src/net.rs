@@ -1,6 +1,6 @@
 use std::io::{self, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,11 +14,13 @@ use lanfs_proto::{
 };
 use parking_lot::{Mutex, RwLock};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::BufWriter;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
+use crate::config::{NetworkProfile, TransportMode};
+use crate::quic::{connect_quic, QuicClientOptions};
 use crate::stats::{ClientState, ClientStats};
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -26,8 +28,10 @@ const CHANNEL_QUEUE_CAP: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub enum RpcError {
-    /// Circuit breaker is open or transport disconnected/timed out -> map to STATUS_DEVICE_NOT_CONNECTED.
+    /// Circuit breaker is open or transport stream closed/reset -> map to STATUS_DEVICE_NOT_CONNECTED.
     Disconnected(String),
+    /// Individual RPC deadline expired while stream may still be open -> map to STATUS_DEVICE_NOT_CONNECTED.
+    Timeout(String),
     /// Handle or detached operation targeted an obsolete `server_epoch` -> map to STATUS_FILE_INVALID.
     StaleEpoch,
     /// Server returned a structured protocol error code.
@@ -44,8 +48,12 @@ impl RpcError {
         }
     }
 
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
     pub fn is_disconnected(&self) -> bool {
-        matches!(self, Self::Disconnected(_))
+        matches!(self, Self::Disconnected(_) | Self::Timeout(_))
     }
 }
 
@@ -53,6 +61,7 @@ impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Disconnected(s) => write!(f, "disconnected: {s}"),
+            Self::Timeout(s) => write!(f, "timeout: {s}"),
             Self::StaleEpoch => write!(f, "stale server epoch"),
             Self::Server(e) => write!(f, "server error: {e}"),
             Self::Protocol(s) => write!(f, "protocol error: {s}"),
@@ -143,11 +152,16 @@ impl ControlEventRouter {
     }
 }
 
-/// A single persistent, full-duplex pipelined TCP channel (`TCP_NODELAY`, dedicated reader + writer tasks).
+static NEXT_CHAN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A single persistent, full-duplex pipelined RPC channel (TCP or QUIC stream)
+/// with dedicated reader + writer tasks.
 pub struct TcpChannel {
+    chan_id: u64,
     write_tx: mpsc::Sender<WireFrame>,
     pending: Arc<PendingMap>,
     next_req_id: AtomicU64,
+    closed: Arc<AtomicBool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -156,24 +170,41 @@ impl TcpChannel {
         stream: TcpStream,
         event_router: Option<Arc<ControlEventRouter>>,
         stats: Arc<ClientStats>,
-        on_disconnect: Arc<dyn Fn(&str) + Send + Sync>,
+        on_disconnect: Arc<dyn Fn(u64, &str) + Send + Sync>,
     ) -> Arc<Self> {
         configure_tcp_socket(&stream);
-        let (mut read_half, write_half) = stream.into_split();
+        let (read_half, write_half) = stream.into_split();
+        Self::from_io(read_half, write_half, event_router, stats, on_disconnect)
+    }
+
+    fn from_io<R, W>(
+        mut read_half: R,
+        write_half: W,
+        event_router: Option<Arc<ControlEventRouter>>,
+        stats: Arc<ClientStats>,
+        on_disconnect: Arc<dyn Fn(u64, &str) + Send + Sync>,
+    ) -> Arc<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let chan_id = NEXT_CHAN_ID.fetch_add(1, Ordering::Relaxed);
         let (write_tx, mut write_rx) = mpsc::channel::<WireFrame>(CHANNEL_QUEUE_CAP);
         let pending: Arc<PendingMap> = Arc::new(DashMap::new());
+        let closed = Arc::new(AtomicBool::new(false));
 
         let pending_writer = Arc::clone(&pending);
         let disc_writer = Arc::clone(&on_disconnect);
         let stats_writer = Arc::clone(&stats);
+        let closed_writer = Arc::clone(&closed);
         let writer_handle = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
             let mut bw = BufWriter::with_capacity(256 * 1024, write_half);
             while let Some(first) = write_rx.recv().await {
                 let first_bytes = (FRAME_HEADER_LEN + first.payload.len()) as u64;
                 if let Err(e) = first.write_async(&mut bw).await {
+                    closed_writer.store(true, Ordering::SeqCst);
                     fail_all_pending(&pending_writer, &format!("write error: {e}"));
-                    disc_writer(&format!("tcp write error: {e}"));
+                    disc_writer(chan_id, &format!("stream write error: {e}"));
                     return;
                 }
                 let mut sent_bytes = first_bytes;
@@ -183,8 +214,9 @@ impl TcpChannel {
                         Ok(next) => {
                             let next_bytes = (FRAME_HEADER_LEN + next.payload.len()) as u64;
                             if let Err(e) = next.write_async(&mut bw).await {
+                                closed_writer.store(true, Ordering::SeqCst);
                                 fail_all_pending(&pending_writer, &format!("write error: {e}"));
-                                disc_writer(&format!("tcp write error: {e}"));
+                                disc_writer(chan_id, &format!("stream write error: {e}"));
                                 return;
                             }
                             sent_bytes = sent_bytes.saturating_add(next_bytes);
@@ -194,16 +226,19 @@ impl TcpChannel {
                     }
                 }
                 if let Err(e) = bw.flush().await {
+                    closed_writer.store(true, Ordering::SeqCst);
                     fail_all_pending(&pending_writer, &format!("flush error: {e}"));
-                    disc_writer(&format!("tcp flush error: {e}"));
+                    disc_writer(chan_id, &format!("stream flush error: {e}"));
                     return;
                 }
                 stats_writer.add_tx_bytes(sent_bytes);
             }
+            let _ = tokio::time::timeout(Duration::from_millis(500), bw.shutdown()).await;
         });
 
         let pending_reader = Arc::clone(&pending);
         let disc_reader = on_disconnect;
+        let closed_reader = Arc::clone(&closed);
         let reader_handle = tokio::spawn(async move {
             loop {
                 match WireFrame::read_async_opt(&mut read_half).await {
@@ -226,25 +261,29 @@ impl TcpChannel {
                                 }
                             }
                             Ok(DecodedFrame::Request { .. }) => {
+                                closed_reader.store(true, Ordering::SeqCst);
                                 fail_all_pending(&pending_reader, "unexpected request from server");
-                                disc_reader("unexpected request frame from server");
+                                disc_reader(chan_id, "unexpected request frame from server");
                                 return;
                             }
                             Err(e) => {
+                                closed_reader.store(true, Ordering::SeqCst);
                                 fail_all_pending(&pending_reader, &format!("decode error: {e}"));
-                                disc_reader(&format!("frame decode error: {e}"));
+                                disc_reader(chan_id, &format!("frame decode error: {e}"));
                                 return;
                             }
                         }
                     }
                     Ok(None) => {
+                        closed_reader.store(true, Ordering::SeqCst);
                         fail_all_pending(&pending_reader, "connection closed by peer");
-                        disc_reader("connection closed (EOF)");
+                        disc_reader(chan_id, "connection closed (EOF)");
                         return;
                     }
                     Err(e) => {
+                        closed_reader.store(true, Ordering::SeqCst);
                         fail_all_pending(&pending_reader, &format!("read error: {e}"));
-                        disc_reader(&format!("tcp read error: {e}"));
+                        disc_reader(chan_id, &format!("stream read error: {e}"));
                         return;
                     }
                 }
@@ -252,11 +291,22 @@ impl TcpChannel {
         });
 
         Arc::new(Self {
+            chan_id,
             write_tx,
             pending,
             next_req_id: AtomicU64::new(1),
+            closed,
             tasks: Mutex::new(vec![writer_handle, reader_handle]),
         })
+    }
+
+    #[inline]
+    pub fn chan_id(&self) -> u64 {
+        self.chan_id
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst) || self.write_tx.is_closed()
     }
 
     /// Execute one pipelined RPC with an end-to-end deadline covering BOTH outbound queue
@@ -275,6 +325,8 @@ impl TcpChannel {
     }
 
     /// Execute one pipelined RPC whose `WireFrame` is constructed directly from borrowed inputs.
+    /// Cancel-safe: a drop guard always cleans up `pending` on future cancellation, and a
+    /// post-insert `is_closed()` check eliminates lost wakeups if reader/writer exited concurrently.
     pub async fn call_encoded<F>(
         &self,
         timeout: Duration,
@@ -283,22 +335,48 @@ impl TcpChannel {
     where
         F: FnOnce(u64) -> Result<WireFrame, RpcError>,
     {
+        struct PendingGuard<'a> {
+            pending: &'a PendingMap,
+            req_id: u64,
+            active: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.pending.remove(&self.req_id);
+                }
+            }
+        }
+
+        if self.is_closed() {
+            return Err(RpcError::Disconnected("channel closed".into()));
+        }
+
         let deadline = tokio::time::Instant::now() + timeout;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let frame = build_frame(req_id)?;
 
         let (tx, rx) = oneshot::channel();
         self.pending.insert(req_id, tx);
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            req_id,
+            active: true,
+        };
+
+        // C13: Re-check closed AFTER inserting into `pending` (paired with SeqCst store before
+        // `fail_all_pending`) so a concurrent reader/writer exit can never cause a lost wakeup.
+        if self.is_closed() {
+            return Err(RpcError::Disconnected("channel closed".into()));
+        }
 
         match tokio::time::timeout_at(deadline, self.write_tx.send(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
-                self.pending.remove(&req_id);
                 return Err(RpcError::Disconnected("channel writer closed".into()));
             }
             Err(_) => {
-                self.pending.remove(&req_id);
-                return Err(RpcError::Disconnected(format!(
+                return Err(RpcError::Timeout(format!(
                     "rpc outbound queue timeout after {}ms",
                     timeout.as_millis()
                 )));
@@ -306,19 +384,23 @@ impl TcpChannel {
         }
 
         match tokio::time::timeout_at(deadline, rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err(RpcError::Disconnected("response channel dropped".into())),
-            Err(_) => {
-                self.pending.remove(&req_id);
-                Err(RpcError::Disconnected(format!(
-                    "rpc timeout after {}ms",
-                    timeout.as_millis()
-                )))
+            Ok(Ok(res)) => {
+                guard.active = false;
+                res
             }
+            Ok(Err(_)) => {
+                guard.active = false;
+                Err(RpcError::Disconnected("response channel dropped".into()))
+            }
+            Err(_) => Err(RpcError::Timeout(format!(
+                "rpc timeout after {}ms",
+                timeout.as_millis()
+            ))),
         }
     }
 
     pub fn shutdown(&self, reason: &str) {
+        self.closed.store(true, Ordering::SeqCst);
         fail_all_pending(&self.pending, reason);
         let mut tasks = self.tasks.lock();
         for h in tasks.drain(..) {
@@ -460,38 +542,148 @@ pub type SessionReadyCallback =
 /// Callback invoked whenever the circuit trips open.
 pub type CircuitOpenCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
-struct ActiveSession {
-    generation: u64,
-    #[allow(dead_code)]
-    session_id: u64,
-    server_epoch: u64,
-    #[allow(dead_code)]
-    capabilities: u32,
-    control: Arc<TcpChannel>,
-    data_conns: Vec<Arc<TcpChannel>>,
-    sync_lanes: Vec<SyncDataLane>,
-    heartbeat: JoinHandle<()>,
+/// Transport & network profile options for [`NetPool`].
+#[derive(Debug, Clone, Default)]
+pub struct NetTransportOptions {
+    pub transport: TransportMode,
+    pub network_profile: NetworkProfile,
+    pub quic: QuicClientOptions,
 }
 
-impl ActiveSession {
-    fn shutdown(&self, reason: &str) {
-        self.heartbeat.abort();
-        self.control.shutdown(reason);
-        for c in &self.data_conns {
-            c.shutdown(reason);
+impl NetTransportOptions {
+    pub fn is_wan_like(&self) -> bool {
+        self.network_profile == NetworkProfile::Wan || self.transport == TransportMode::Quic
+    }
+}
+
+/// Individually-recoverable data channel slot (TCP connection or QUIC bidirectional stream).
+struct DataSlot {
+    channel: RwLock<Option<Arc<TcpChannel>>>,
+    rebuilding: AtomicBool,
+}
+
+impl DataSlot {
+    fn new(ch: Arc<TcpChannel>) -> Arc<Self> {
+        Arc::new(Self {
+            channel: RwLock::new(Some(ch)),
+            rebuilding: AtomicBool::new(false),
+        })
+    }
+
+    fn get_live(&self) -> Option<Arc<TcpChannel>> {
+        let ch = self.channel.read().as_ref().map(Arc::clone)?;
+        if ch.is_closed() {
+            None
+        } else {
+            Some(ch)
         }
-        for lane in &self.sync_lanes {
-            lane.shutdown();
+    }
+
+    /// Clears the slot ONLY if it matches `failed_chan_id` (or if `failed_chan_id` is `None`).
+    /// Returns `false` if a newer replacement channel with a different `chan_id` is already installed.
+    fn clear_if_same(&self, failed_chan_id: Option<u64>, reason: &str) -> bool {
+        let mut g = self.channel.write();
+        match (g.as_ref(), failed_chan_id) {
+            (Some(cur), Some(fid)) if cur.chan_id() == fid => {
+                if let Some(old) = g.take() {
+                    old.shutdown(reason);
+                }
+                true
+            }
+            (Some(_), Some(_)) => false,
+            (Some(_), None) => {
+                if let Some(old) = g.take() {
+                    old.shutdown(reason);
+                }
+                true
+            }
+            (None, _) => true,
+        }
+    }
+
+    fn shutdown(&self, reason: &str) {
+        if let Some(old) = self.channel.write().take() {
+            old.shutdown(reason);
         }
     }
 }
 
-/// Multi-connection pipelined TCP pool with 1s PING/PONG heartbeat, strict end-to-end timeout
-/// circuit breaker, and automatic background reconnection.
+struct ActiveSession {
+    generation: u64,
+    session_id: u64,
+    server_epoch: u64,
+    #[allow(dead_code)]
+    capabilities: u32,
+    resolved_addr: SocketAddr,
+    resolved_target: String,
+    quic: Option<(quinn::Endpoint, quinn::Connection)>,
+    control: Arc<TcpChannel>,
+    data_slots: Vec<Arc<DataSlot>>,
+    sync_lanes: Vec<SyncDataLane>,
+    heartbeat: JoinHandle<()>,
+    shutting_down: AtomicBool,
+    rebuild_tasks: Mutex<Vec<JoinHandle<()>>>,
+    control_timeout_misses: Arc<AtomicU32>,
+}
+
+impl ActiveSession {
+    fn live_data_count(&self) -> usize {
+        self.data_slots
+            .iter()
+            .filter(|slot| slot.get_live().is_some())
+            .count()
+    }
+
+    fn is_transport_alive(&self) -> bool {
+        !self.shutting_down.load(Ordering::Acquire)
+            && !self.control.is_closed()
+            && self
+                .quic
+                .as_ref()
+                .map(|(_, c)| c.close_reason().is_none())
+                .unwrap_or(true)
+    }
+
+    fn track_rebuild_task(&self, handle: JoinHandle<()>) {
+        let mut tasks = self.rebuild_tasks.lock();
+        tasks.retain(|h| !h.is_finished());
+        if self.shutting_down.load(Ordering::Acquire) {
+            handle.abort();
+        } else {
+            tasks.push(handle);
+        }
+    }
+
+    fn shutdown(&self, reason: &str) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.heartbeat.abort();
+        {
+            let mut tasks = self.rebuild_tasks.lock();
+            for h in tasks.drain(..) {
+                h.abort();
+            }
+        }
+        self.control.shutdown(reason);
+        for slot in &self.data_slots {
+            slot.shutdown(reason);
+        }
+        for lane in &self.sync_lanes {
+            lane.shutdown();
+        }
+        if let Some((ref ep, ref conn)) = self.quic {
+            conn.close(quinn::VarInt::from_u32(0), b"session shutdown");
+            ep.close(quinn::VarInt::from_u32(0), b"session shutdown");
+        }
+    }
+}
+
+/// Multi-connection pipelined TCP / QUIC (TLS 1.3 + BBR) pool with adaptive heartbeat,
+/// per-data-stream fault isolation, strict end-to-end timeout circuit breaker, and auto-reconnect.
 pub struct NetPool {
     server_addr: String,
     target: String,
     auth_token: String,
+    transport_opts: NetTransportOptions,
     data_conn_count: usize,
     rpc_timeout: Duration,
     stats: Arc<ClientStats>,
@@ -517,10 +709,34 @@ impl NetPool {
         stats: Arc<ClientStats>,
         event_tx: mpsc::UnboundedSender<(u64, ServerEvent)>,
     ) -> Arc<Self> {
+        Self::new_with_options(
+            server_addr,
+            target,
+            auth_token,
+            data_conn_count,
+            timeout_ms,
+            NetTransportOptions::default(),
+            stats,
+            event_tx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        server_addr: String,
+        target: String,
+        auth_token: String,
+        data_conn_count: usize,
+        timeout_ms: u64,
+        transport_opts: NetTransportOptions,
+        stats: Arc<ClientStats>,
+        event_tx: mpsc::UnboundedSender<(u64, ServerEvent)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             server_addr,
             target,
             auth_token,
+            transport_opts,
             data_conn_count: data_conn_count.max(1),
             rpc_timeout: Duration::from_millis(timeout_ms),
             stats,
@@ -574,8 +790,241 @@ impl NetPool {
         self.session
             .read()
             .as_ref()
-            .map(|s| s.data_conns.len())
+            .map(|s| s.live_data_count())
             .unwrap_or(0)
+    }
+
+    fn effective_connect_timeout(&self) -> Duration {
+        if self.transport_opts.is_wan_like() {
+            self.rpc_timeout
+                .clamp(Duration::from_secs(4), Duration::from_secs(15))
+        } else {
+            self.rpc_timeout.min(Duration::from_millis(2000))
+        }
+    }
+
+    /// Marks a single data slot dead and spawns a lightweight background rebuild of ONLY that
+    /// stream without tearing down Control or healthy sibling streams (eliminates single-RST
+    /// session nuke). Trips the global circuit only if the underlying QUIC connection closed.
+    fn handle_data_slot_disconnect(
+        self: &Arc<Self>,
+        session_gen: u64,
+        slot_idx: usize,
+        failed_chan_id: Option<u64>,
+        reason: &str,
+    ) {
+        if self.is_circuit_open() || self.current_generation() != session_gen {
+            return;
+        }
+        let session = {
+            let g = self.session.read();
+            match g.as_ref() {
+                Some(s) if s.generation == session_gen && !s.shutting_down.load(Ordering::Acquire) => {
+                    Arc::clone(s)
+                }
+                _ => return,
+            }
+        };
+        if let Some((_, ref conn)) = session.quic {
+            if conn.close_reason().is_some() {
+                self.trip_circuit(session_gen, reason);
+                return;
+            }
+        }
+        let Some(slot) = session.data_slots.get(slot_idx) else {
+            return;
+        };
+        // C5: Ignore delayed disconnect callback from an obsolete channel already replaced in this slot.
+        if !slot.clear_if_same(failed_chan_id, reason) {
+            return;
+        }
+        tracing::warn!(
+            generation = session_gen,
+            slot_idx,
+            live = session.live_data_count(),
+            reason,
+            "LanFS single data lane disconnected; isolating and rebuilding lane in background"
+        );
+
+        if slot
+            .rebuilding
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let pool = Arc::clone(self);
+        let slot_arc = Arc::clone(slot);
+        let sess_for_task = Arc::clone(&session);
+        let rebuild_handle = tokio::spawn(async move {
+            struct RebuildGuard(Arc<DataSlot>);
+            impl Drop for RebuildGuard {
+                fn drop(&mut self) {
+                    self.0.rebuilding.store(false, Ordering::Release);
+                }
+            }
+            let _guard = RebuildGuard(Arc::clone(&slot_arc));
+            let connect_timeout = pool.effective_connect_timeout();
+            let mut last_err = String::new();
+
+            for attempt in 0..3u32 {
+                if pool.shutdown_flag.load(Ordering::Acquire) != 0
+                    || pool.is_circuit_open()
+                    || pool.current_generation() != session_gen
+                    || sess_for_task.shutting_down.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
+                }
+                match pool
+                    .open_single_data_channel(&sess_for_task, slot_idx, connect_timeout)
+                    .await
+                {
+                    Ok(ch) => {
+                        // C5: Validate generation, channel liveness, and !shutting_down under the
+                        // slot write lock so shutdown() can never miss a concurrently installed lane.
+                        let mut g = slot_arc.channel.write();
+                        if pool.shutdown_flag.load(Ordering::Acquire) != 0
+                            || pool.is_circuit_open()
+                            || pool.current_generation() != session_gen
+                            || sess_for_task.shutting_down.load(Ordering::Acquire)
+                            || ch.is_closed()
+                        {
+                            drop(g);
+                            ch.shutdown("session replaced or closed during lane rebuild");
+                            return;
+                        }
+                        if let Some(old) = g.replace(ch) {
+                            old.shutdown("replaced by rebuilt data lane");
+                        }
+                        tracing::info!(
+                            generation = session_gen,
+                            slot_idx,
+                            "LanFS rebuilt isolated data lane cleanly"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        if matches!(e, RpcError::Server(_) | RpcError::Protocol(_)) {
+                            // Session ID invalid on server -> must reconnect full session
+                            pool.trip_circuit(
+                                session_gen,
+                                &format!("data lane reattach rejected: {last_err}"),
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Only trip the global circuit if ZERO live data lanes remain.
+            if !sess_for_task.shutting_down.load(Ordering::Acquire)
+                && sess_for_task.live_data_count() == 0
+            {
+                pool.trip_circuit(
+                    session_gen,
+                    &format!("all data lanes lost (last rebuild error: {last_err})"),
+                );
+            }
+        });
+        session.track_rebuild_task(rebuild_handle);
+    }
+
+    async fn open_single_data_channel(
+        self: &Arc<Self>,
+        session: &Arc<ActiveSession>,
+        slot_idx: usize,
+        connect_timeout: Duration,
+    ) -> Result<Arc<TcpChannel>, RpcError> {
+        let pool_weak = Arc::downgrade(self);
+        let gen = session.generation;
+        let on_slot_disc: Arc<dyn Fn(u64, &str) + Send + Sync> =
+            Arc::new(move |chan_id: u64, reason: &str| {
+                if let Some(p) = pool_weak.upgrade() {
+                    p.handle_data_slot_disconnect(gen, slot_idx, Some(chan_id), reason);
+                }
+            });
+        let ch = match session.quic {
+            Some((_, ref conn)) => {
+                let (send, recv) = tokio::time::timeout(connect_timeout, conn.open_bi())
+                    .await
+                    .map_err(|_| RpcError::Disconnected("QUIC data open_bi timeout".into()))?
+                    .map_err(|e| RpcError::Disconnected(format!("QUIC data open_bi failed: {e}")))?;
+                TcpChannel::from_io(recv, send, None, Arc::clone(&self.stats), on_slot_disc)
+            }
+            None => {
+                let s = tokio::time::timeout(connect_timeout, TcpStream::connect(session.resolved_addr))
+                    .await
+                    .map_err(|_| RpcError::Disconnected("data connect timeout".into()))?
+                    .map_err(|e| RpcError::Disconnected(format!("data connect failed: {e}")))?;
+                TcpChannel::from_stream(s, None, Arc::clone(&self.stats), on_slot_disc)
+            }
+        };
+
+        match ch
+            .call(
+                Request::Hello(HelloReq {
+                    protocol_version: PROTOCOL_VERSION,
+                    channel_kind: ChannelKind::Data,
+                    session_id: session.session_id,
+                    capabilities: capabilities::DEFAULT_CLIENT,
+                    auth_token: self.auth_token.clone(),
+                    target: session.resolved_target.clone(),
+                }),
+                false,
+                connect_timeout,
+            )
+            .await
+        {
+            Ok(Response::HelloAck(_)) => Ok(ch),
+            Ok(other) => {
+                ch.shutdown("bad data hello ack");
+                Err(RpcError::Protocol(format!(
+                    "expected Data HelloAck, got {:?}",
+                    other.op_code()
+                )))
+            }
+            Err(e) => {
+                ch.shutdown("data hello failed");
+                Err(e)
+            }
+        }
+    }
+
+    async fn pick_healthy_data_slot(
+        &self,
+        session: &Arc<ActiveSession>,
+        preferred_start: usize,
+    ) -> Result<(usize, Arc<TcpChannel>), RpcError> {
+        let n = session.data_slots.len();
+        // C7: Allow up to ~1.5s (75 * 20ms) while control is alive and a slot rebuild is active,
+        // while failing fast if control died or nothing is rebuilding.
+        for wait_step in 0..75 {
+            if self.is_circuit_open() || session.shutting_down.load(Ordering::Acquire) {
+                return Err(RpcError::Disconnected("circuit open".into()));
+            }
+            for offset in 0..n {
+                let idx = (preferred_start + offset) % n;
+                if let Some(ch) = session.data_slots[idx].get_live() {
+                    return Ok((idx, ch));
+                }
+            }
+            let any_rebuilding = session
+                .data_slots
+                .iter()
+                .any(|s| s.rebuilding.load(Ordering::Acquire));
+            if !session.is_transport_alive() || (!any_rebuilding && wait_step >= 5) {
+                break;
+            }
+            if wait_step < 74 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        Err(RpcError::Disconnected("no healthy data lanes available".into()))
     }
 
     /// Perform initial synchronous connection + handshake + `GET_META_TREE` + `STATFS` before mount.
@@ -629,19 +1078,30 @@ impl NetPool {
     }
 
     /// Trip the circuit breaker immediately, failing all pending RPCs in `< 1ms` and triggering reconnect.
+    /// C6: Serializes generation validation and session teardown under `self.session.write()` so a
+    /// delayed callback from an old generation can NEVER take down a newly published session.
     pub fn trip_circuit(&self, failed_gen: u64, reason: &str) {
-        let cur_gen = self.generation.load(Ordering::Acquire);
-        if failed_gen != cur_gen {
-            return;
-        }
-        let prev = self
-            .circuit_state
-            .swap(CircuitState::Open as u8, Ordering::AcqRel);
-        if prev == CircuitState::Closed as u8 {
-            tracing::warn!(generation = failed_gen, reason, "LanFS circuit breaker OPEN");
-            if let Some(old) = self.session.write().take() {
-                old.shutdown(reason);
+        let tripped = {
+            let mut sess_g = self.session.write();
+            let matches_active = sess_g
+                .as_ref()
+                .map(|s| s.generation == failed_gen)
+                .unwrap_or(false);
+            if !matches_active {
+                return;
             }
+            let prev = self
+                .circuit_state
+                .swap(CircuitState::Open as u8, Ordering::AcqRel);
+            if prev == CircuitState::Closed as u8 {
+                sess_g.take()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = tripped {
+            tracing::warn!(generation = failed_gen, reason, "LanFS circuit breaker OPEN");
+            old.shutdown(reason);
             if let Some(cb) = self.on_circuit_open.read().as_ref() {
                 cb(reason);
             }
@@ -650,6 +1110,14 @@ impl NetPool {
     }
 
     fn active_session(&self, expected_epoch: Option<u64>) -> Result<Arc<ActiveSession>, RpcError> {
+        self.active_session_checked(expected_epoch, None)
+    }
+
+    fn active_session_checked(
+        &self,
+        expected_epoch: Option<u64>,
+        expected_gen: Option<u64>,
+    ) -> Result<Arc<ActiveSession>, RpcError> {
         if self.is_circuit_open() {
             return Err(RpcError::Disconnected("circuit open".into()));
         }
@@ -658,6 +1126,14 @@ impl NetPool {
             Some(s) => Arc::clone(s),
             None => return Err(RpcError::Disconnected("no active session".into())),
         };
+        if let Some(exp_gen) = expected_gen {
+            if exp_gen != 0 && session.generation != exp_gen {
+                return Err(RpcError::Disconnected(format!(
+                    "session generation changed ({exp_gen} -> {})",
+                    session.generation
+                )));
+            }
+        }
         if let Some(exp) = expected_epoch {
             if exp != 0 && session.server_epoch != exp {
                 return Err(RpcError::StaleEpoch);
@@ -667,6 +1143,9 @@ impl NetPool {
     }
 
     /// Execute an RPC on the Control stream, optionally enforcing `expected_epoch`.
+    /// C10: Distinguishes transient RPC timeout from hard channel EOF/reset: in WAN/QUIC mode,
+    /// applies a 3-miss consecutive-timeout budget before tripping the circuit while still
+    /// tripping immediately on hard stream closure.
     pub async fn call_control(
         &self,
         expected_epoch: Option<u64>,
@@ -678,76 +1157,259 @@ impl NetPool {
             .control
             .call(req, try_compress, self.rpc_timeout)
             .await;
-        if let Err(RpcError::Disconnected(ref reason)) = res {
-            self.trip_circuit(session.generation, reason);
+        match &res {
+            Ok(_) => {
+                session.control_timeout_misses.store(0, Ordering::Release);
+            }
+            Err(RpcError::Timeout(reason)) if !session.control.is_closed() => {
+                let max_misses: u32 = if self.transport_opts.is_wan_like() { 3 } else { 1 };
+                let misses = session
+                    .control_timeout_misses
+                    .fetch_add(1, Ordering::AcqRel)
+                    + 1;
+                if misses >= max_misses {
+                    self.trip_circuit(
+                        session.generation,
+                        &format!("control rpc timed out {misses}x: {reason}"),
+                    );
+                } else {
+                    tracing::warn!(
+                        misses,
+                        max_misses,
+                        reason,
+                        "WAN control RPC timed out; tolerating transient jitter"
+                    );
+                }
+            }
+            Err(RpcError::Timeout(reason)) | Err(RpcError::Disconnected(reason)) => {
+                self.trip_circuit(session.generation, reason);
+            }
+            _ => {}
         }
         res
     }
 
-    /// Execute a read / dir-pack RPC on a round-robin pipelined Data connection.
-    pub async fn call_data_rr(
-        &self,
+    /// Execute an idempotent read / dir-pack RPC on a round-robin pipelined Data lane,
+    /// transparently retrying on another healthy lane if a single stream suffers a TCP RST/EOF.
+    pub async fn call_data_rr_idempotent(
+        self: &Arc<Self>,
         expected_epoch: Option<u64>,
         req: Request,
         try_compress: bool,
     ) -> Result<Response, RpcError> {
-        let session = self.active_session(expected_epoch)?;
-        let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % session.data_conns.len();
-        let res = session.data_conns[idx]
-            .call(req, try_compress, self.rpc_timeout)
-            .await;
-        if let Err(RpcError::Disconnected(ref reason)) = res {
-            self.trip_circuit(session.generation, reason);
+        let max_attempts = if self.transport_opts.is_wan_like() { 3 } else { 2 };
+        let mut last_err = RpcError::Disconnected("no data channels".into());
+        let mut req_opt = Some(req);
+        for attempt in 0..max_attempts {
+            let session = self.active_session(expected_epoch)?;
+            let start_idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % session.data_slots.len();
+            let (idx, ch) = match self.pick_healthy_data_slot(&session, start_idx).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if session.live_data_count() == 0 {
+                        self.trip_circuit(session.generation, "all data lanes unavailable");
+                    }
+                    return Err(e);
+                }
+            };
+            let call_req = if attempt + 1 < max_attempts {
+                req_opt.as_ref().expect("req available").clone()
+            } else {
+                req_opt.take().expect("req available")
+            };
+            let res = ch.call(call_req, try_compress, self.rpc_timeout).await;
+            match res {
+                Ok(r) => return Ok(r),
+                Err(err) if err.is_disconnected() => {
+                    let reason = err.to_string();
+                    self.handle_data_slot_disconnect(
+                        session.generation,
+                        idx,
+                        Some(ch.chan_id()),
+                        &reason,
+                    );
+                    last_err = err;
+                    if self.is_circuit_open() || attempt + 1 >= max_attempts {
+                        break;
+                    }
+                    continue;
+                }
+                Err(other) => return Err(other),
+            }
         }
-        res
+        Err(last_err)
     }
 
-    /// Execute a zero-clone `PWRITE` RPC striped round-robin across all pipelined Data connections.
+    /// Execute a read / dir-pack RPC on a round-robin pipelined Data connection.
+    pub async fn call_data_rr(
+        self: &Arc<Self>,
+        expected_epoch: Option<u64>,
+        req: Request,
+        try_compress: bool,
+    ) -> Result<Response, RpcError> {
+        self.call_data_rr_idempotent(expected_epoch, req, try_compress)
+            .await
+    }
+
+    /// Execute a zero-clone `PWRITE` RPC striped round-robin across healthy pipelined Data lanes.
     /// Encodes directly from `data: &[u8]` via `PWriteReq::encode_borrowed_frame` (single allocation).
     /// Safe for concurrent disjoint writes on the same `fid` because `WriteTracker` serializes
     /// overlapping ranges and drains all in-flight writes before `FLUSH` / `SET_SIZE` / `RENAME`.
     pub async fn call_pwrite_slice_rr(
-        &self,
+        self: &Arc<Self>,
         expected_epoch: Option<u64>,
         fid: u64,
         offset: u64,
         flags: u32,
         data: &[u8],
+        try_compress: bool,
     ) -> Result<Response, RpcError> {
-        let session = self.active_session(expected_epoch)?;
-        let idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % session.data_conns.len();
-        let res = session.data_conns[idx]
+        self.call_pwrite_slice_rr_pinned(expected_epoch, None, fid, offset, flags, data, try_compress)
+            .await
+    }
+
+    /// Generation-pinned variant of `call_pwrite_slice_rr` (C3): prevents a stale async write task
+    /// from issuing follow-up short-write chunks onto a post-reconnect session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_pwrite_slice_rr_pinned(
+        self: &Arc<Self>,
+        expected_epoch: Option<u64>,
+        expected_gen: Option<u64>,
+        fid: u64,
+        offset: u64,
+        flags: u32,
+        data: &[u8],
+        try_compress: bool,
+    ) -> Result<Response, RpcError> {
+        let session = self.active_session_checked(expected_epoch, expected_gen)?;
+        let start_idx = self.rr_idx.fetch_add(1, Ordering::Relaxed) % session.data_slots.len();
+        let (idx, ch) = match self.pick_healthy_data_slot(&session, start_idx).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                if session.live_data_count() == 0 {
+                    self.trip_circuit(session.generation, "all data lanes unavailable");
+                }
+                return Err(e);
+            }
+        };
+        let res = ch
             .call_encoded(self.rpc_timeout, |req_id| {
                 lanfs_proto::PWriteReq::encode_borrowed_frame(
-                    req_id, fid, offset, flags, data, false,
+                    req_id,
+                    fid,
+                    offset,
+                    flags,
+                    data,
+                    try_compress,
                 )
                 .map_err(|e| RpcError::Protocol(format!("pwrite encode failed: {e}")))
             })
             .await;
-        if let Err(RpcError::Disconnected(ref reason)) = res {
-            self.trip_circuit(session.generation, reason);
+        if let Err(ref err) = res {
+            if err.is_disconnected() {
+                let reason = err.to_string();
+                self.handle_data_slot_disconnect(
+                    session.generation,
+                    idx,
+                    Some(ch.chan_id()),
+                    &reason,
+                );
+                if session.live_data_count() == 0 {
+                    self.trip_circuit(session.generation, &reason);
+                }
+            }
         }
         res
     }
 
-    /// Execute a write / flush RPC pinned deterministically by `fid`, enforcing `expected_epoch`
-    /// so detached writes from a prior epoch can never execute against a restarted server's FIDs.
+    /// Execute a write / flush RPC pinned deterministically by `fid` (falling back to another healthy
+    /// lane if the pinned slot is rebuilding), enforcing `expected_epoch`.
     pub async fn call_data_for_fid(
-        &self,
+        self: &Arc<Self>,
         expected_epoch: Option<u64>,
         fid: u64,
         req: Request,
         try_compress: bool,
     ) -> Result<Response, RpcError> {
         let session = self.active_session(expected_epoch)?;
-        let idx = (fid as usize) % session.data_conns.len();
-        let res = session.data_conns[idx]
-            .call(req, try_compress, self.rpc_timeout)
-            .await;
-        if let Err(RpcError::Disconnected(ref reason)) = res {
-            self.trip_circuit(session.generation, reason);
+        let pref = (fid as usize) % session.data_slots.len();
+        let (idx, ch) = match self.pick_healthy_data_slot(&session, pref).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                if session.live_data_count() == 0 {
+                    self.trip_circuit(session.generation, "all data lanes unavailable");
+                }
+                return Err(e);
+            }
+        };
+        let res = ch.call(req, try_compress, self.rpc_timeout).await;
+        if let Err(ref err) = res {
+            if err.is_disconnected() {
+                let reason = err.to_string();
+                self.handle_data_slot_disconnect(
+                    session.generation,
+                    idx,
+                    Some(ch.chan_id()),
+                    &reason,
+                );
+                if session.live_data_count() == 0 {
+                    self.trip_circuit(session.generation, &reason);
+                }
+            }
         }
         res
+    }
+
+    /// Execute an idempotent FID-pinned RPC (such as `Flush`), transparently retrying on another
+    /// healthy data lane if the chosen lane drops mid-session (C8).
+    pub async fn call_data_for_fid_idempotent(
+        self: &Arc<Self>,
+        expected_epoch: Option<u64>,
+        fid: u64,
+        req: Request,
+        try_compress: bool,
+    ) -> Result<Response, RpcError> {
+        let max_attempts = if self.transport_opts.is_wan_like() { 3 } else { 2 };
+        let mut last_err = RpcError::Disconnected("no data channels".into());
+        let mut req_opt = Some(req);
+        for attempt in 0..max_attempts {
+            let session = self.active_session(expected_epoch)?;
+            let pref = ((fid as usize).wrapping_add(attempt)) % session.data_slots.len();
+            let (idx, ch) = match self.pick_healthy_data_slot(&session, pref).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if session.live_data_count() == 0 {
+                        self.trip_circuit(session.generation, "all data lanes unavailable");
+                    }
+                    return Err(e);
+                }
+            };
+            let call_req = if attempt + 1 < max_attempts {
+                req_opt.as_ref().expect("req available").clone()
+            } else {
+                req_opt.take().expect("req available")
+            };
+            let res = ch.call(call_req, try_compress, self.rpc_timeout).await;
+            match res {
+                Ok(r) => return Ok(r),
+                Err(err) if err.is_disconnected() => {
+                    let reason = err.to_string();
+                    self.handle_data_slot_disconnect(
+                        session.generation,
+                        idx,
+                        Some(ch.chan_id()),
+                        &reason,
+                    );
+                    last_err = err;
+                    if self.is_circuit_open() || attempt + 1 >= max_attempts {
+                        break;
+                    }
+                    continue;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Err(last_err)
     }
 
     /// Zero-hop, zero-alloc synchronous `PREAD` executed directly on the calling WinFsp thread
@@ -773,26 +1435,73 @@ impl NetPool {
             Err(e) => return Some(Err(e)),
         };
 
-        let lane_idx = session.sync_lanes.iter().position(|lane| {
-            !lane.broken.load(Ordering::Acquire)
-                && lane
-                    .in_use
-                    .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-        })?;
-        let lane = &session.sync_lanes[lane_idx];
+        // C7: Try up to 2 healthy sync lanes on transient single-lane transport errors before
+        // falling back to the async pipelined data pool.
+        for attempt in 0..2 {
+            let Some(lane_idx) = session.sync_lanes.iter().position(|lane| {
+                !lane.broken.load(Ordering::Acquire)
+                    && lane
+                        .in_use
+                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+            }) else {
+                return None;
+            };
+            let lane = &session.sync_lanes[lane_idx];
+            match self.pread_on_sync_lane(&session, lane, fid, offset, out_buf) {
+                SyncPReadOutcome::Done(res) => return Some(res),
+                SyncPReadOutcome::RetryableTransportErr(msg) => {
+                    lane.shutdown();
+                    if self.is_circuit_open() {
+                        return Some(Err(RpcError::Disconnected(msg)));
+                    }
+                    if attempt == 0
+                        && session
+                            .sync_lanes
+                            .iter()
+                            .any(|l| !l.broken.load(Ordering::Acquire))
+                    {
+                        tracing::warn!(
+                            reason = %msg,
+                            "sync read lane failed; retrying on another healthy sync lane"
+                        );
+                        continue;
+                    }
+                    if session.live_data_count() > 0 {
+                        tracing::warn!(
+                            reason = %msg,
+                            "sync read lane failed; falling back to async pool"
+                        );
+                        return None;
+                    }
+                    self.trip_circuit(session.generation, &msg);
+                    return Some(Err(RpcError::Disconnected(msg)));
+                }
+            }
+        }
+        None
+    }
+
+    fn pread_on_sync_lane(
+        &self,
+        session: &Arc<ActiveSession>,
+        lane: &SyncDataLane,
+        fid: u64,
+        offset: u64,
+        out_buf: &mut [u8],
+    ) -> SyncPReadOutcome {
         let _guard = SyncLaneGuard(lane);
         if lane.broken.load(Ordering::Acquire) {
-            return Some(Err(RpcError::Disconnected("sync lane shut down".into())));
+            return SyncPReadOutcome::RetryableTransportErr("sync lane shut down".into());
         }
 
-        let fail_lane = |msg: String, proto: bool| -> Option<Result<(usize, u64, bool), RpcError>> {
-            lane.shutdown();
-            self.trip_circuit(session.generation, &msg);
+        let fail_lane = |msg: String, proto: bool| -> SyncPReadOutcome {
             if proto {
-                Some(Err(RpcError::Protocol(msg)))
+                lane.shutdown();
+                self.trip_circuit(session.generation, &msg);
+                SyncPReadOutcome::Done(Err(RpcError::Protocol(msg)))
             } else {
-                Some(Err(RpcError::Disconnected(msg)))
+                SyncPReadOutcome::RetryableTransportErr(msg)
             }
         };
 
@@ -932,7 +1641,7 @@ impl NetPool {
             restore_timeout(timeout_adjusted);
             self.stats
                 .add_rx_bytes((FRAME_HEADER_LEN + hdr.payload_len as usize) as u64);
-            return Some(Ok((data_len, change_seq, eof_b == 1)));
+            return SyncPReadOutcome::Done(Ok((data_len, change_seq, eof_b == 1)));
         }
 
         // Slow path: ERROR response or LZ4-compressed PReadResp (stream stays healthy on valid decode).
@@ -973,7 +1682,7 @@ impl NetPool {
                 req_id: rid,
                 result: Err(ep),
                 ..
-            }) if rid == req_id => Some(Err(RpcError::Server(ep))),
+            }) if rid == req_id => SyncPReadOutcome::Done(Err(RpcError::Server(ep))),
             Ok(DecodedFrame::Response {
                 req_id: rid,
                 result: Ok(Response::PRead(pr)),
@@ -981,7 +1690,7 @@ impl NetPool {
             }) if rid == req_id => {
                 let n = pr.data.len().min(out_buf.len());
                 out_buf[..n].copy_from_slice(&pr.data[..n]);
-                Some(Ok((n, pr.change_seq, pr.eof)))
+                SyncPReadOutcome::Done(Ok((n, pr.change_seq, pr.eof)))
             }
             Ok(other) => fail_lane(format!("sync pread unexpected frame: {other:?}"), true),
             Err(e) => fail_lane(format!("sync pread decode error: {e}"), true),
@@ -1194,31 +1903,107 @@ impl NetPool {
         validate_target_name(&self.target, true)
             .map_err(|e| RpcError::Protocol(format!("invalid target name: {e}")))?;
 
-        let connect_timeout = self.rpc_timeout.min(Duration::from_millis(2000));
+        let connect_timeout = self.effective_connect_timeout();
+        let connect_deadline = tokio::time::Instant::now() + connect_timeout;
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 
-        // 1. Resolve and connect Control stream.
-        let addr = resolve_addr(&self.server_addr, connect_timeout).await?;
-        let ctrl_stream = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
-            .await
-            .map_err(|_| RpcError::Disconnected("control connect timeout".into()))?
-            .map_err(|e| RpcError::Disconnected(format!("control connect failed: {e}")))?;
+        // 1. C14: Resolve ALL addresses and try each in order within the overall connect deadline
+        //    (preserving original `&self.server_addr` for TLS SNI).
+        let addrs = resolve_addrs(&self.server_addr, connect_timeout).await?;
 
         let pool_weak = Arc::downgrade(self);
-        let on_disc: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |reason: &str| {
-            if let Some(p) = pool_weak.upgrade() {
-                p.trip_circuit(new_gen, reason);
-            }
-        });
+        let on_ctrl_disc: Arc<dyn Fn(u64, &str) + Send + Sync> =
+            Arc::new(move |_chan_id: u64, reason: &str| {
+                if let Some(p) = pool_weak.upgrade() {
+                    p.trip_circuit(new_gen, reason);
+                }
+            });
 
-        // Buffer push events arriving during GET_META_TREE so none are lost or applied prematurely.
         let event_router = ControlEventRouter::new_buffering(new_gen);
-        let control = TcpChannel::from_stream(
-            ctrl_stream,
-            Some(Arc::clone(&event_router)),
-            Arc::clone(&self.stats),
-            Arc::clone(&on_disc),
-        );
+        let mut connected: Option<(SocketAddr, Option<(quinn::Endpoint, quinn::Connection)>, Arc<TcpChannel>)> = None;
+        let mut last_connect_err = RpcError::Disconnected("no resolved addresses".into());
+        let total_addrs = addrs.len();
+        for (i, candidate) in addrs.into_iter().enumerate() {
+            let rem = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                last_connect_err = RpcError::Disconnected("control connect timeout".into());
+                break;
+            }
+            let left = (total_addrs - i) as u32;
+            let step_timeout = (rem / left).max(Duration::from_millis(500)).min(rem);
+            match self.transport_opts.transport {
+                TransportMode::Quic => {
+                    match connect_quic(
+                        candidate,
+                        &self.server_addr,
+                        &self.transport_opts.quic,
+                        step_timeout,
+                    )
+                    .await
+                    {
+                        Ok((ep, conn)) => {
+                            let rem_bi = connect_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            match tokio::time::timeout(rem_bi, conn.open_bi()).await {
+                                Ok(Ok((send, recv))) => {
+                                    let ch = TcpChannel::from_io(
+                                        recv,
+                                        send,
+                                        Some(Arc::clone(&event_router)),
+                                        Arc::clone(&self.stats),
+                                        Arc::clone(&on_ctrl_disc),
+                                    );
+                                    connected = Some((candidate, Some((ep, conn)), ch));
+                                    break;
+                                }
+                                Ok(Err(e)) => {
+                                    conn.close(quinn::VarInt::from_u32(0), b"open_bi failed");
+                                    ep.close(quinn::VarInt::from_u32(0), b"open_bi failed");
+                                    last_connect_err = RpcError::Disconnected(format!(
+                                        "QUIC control open_bi failed: {e}"
+                                    ));
+                                }
+                                Err(_) => {
+                                    conn.close(quinn::VarInt::from_u32(0), b"open_bi timeout");
+                                    ep.close(quinn::VarInt::from_u32(0), b"open_bi timeout");
+                                    last_connect_err =
+                                        RpcError::Disconnected("QUIC control open_bi timeout".into());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            last_connect_err = e;
+                        }
+                    }
+                }
+                TransportMode::Tcp => {
+                    match tokio::time::timeout(step_timeout, TcpStream::connect(candidate)).await {
+                        Ok(Ok(ctrl_stream)) => {
+                            let ch = TcpChannel::from_stream(
+                                ctrl_stream,
+                                Some(Arc::clone(&event_router)),
+                                Arc::clone(&self.stats),
+                                Arc::clone(&on_ctrl_disc),
+                            );
+                            connected = Some((candidate, None, ch));
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            last_connect_err =
+                                RpcError::Disconnected(format!("control connect failed: {e}"));
+                        }
+                        Err(_) => {
+                            last_connect_err =
+                                RpcError::Disconnected("control connect timeout".into());
+                        }
+                    }
+                }
+            }
+        }
+        let (addr, quic_pair, control) = match connected {
+            Some(c) => c,
+            None => return Err(last_connect_err),
+        };
 
         // 2. Control HELLO handshake (with target selection).
         let ack = match control
@@ -1239,6 +2024,10 @@ impl NetPool {
             Ok(Response::HelloAck(ack)) => ack,
             Ok(other) => {
                 control.shutdown("bad hello ack");
+                if let Some((ref ep, ref conn)) = quic_pair {
+                    conn.close(quinn::VarInt::from_u32(0), b"bad hello ack");
+                    ep.close(quinn::VarInt::from_u32(0), b"bad hello ack");
+                }
                 return Err(RpcError::Protocol(format!(
                     "expected HelloAck, got {:?}",
                     other.op_code()
@@ -1246,12 +2035,19 @@ impl NetPool {
             }
             Err(e) => {
                 control.shutdown("hello failed");
+                if let Some((ref ep, ref conn)) = quic_pair {
+                    conn.close(quinn::VarInt::from_u32(0), b"hello failed");
+                    ep.close(quinn::VarInt::from_u32(0), b"hello failed");
+                }
                 return Err(e);
             }
         };
 
-        // 3. Connect async Data pool streams + dedicated blocking SyncDataLanes in parallel.
-        let sync_lane_count = self.data_conn_count.min(4).max(1);
+        // 3. Connect async Data pool streams (+ blocking SyncDataLanes on TCP only).
+        let sync_lane_count = match self.transport_opts.transport {
+            TransportMode::Tcp => self.data_conn_count.min(4).max(1),
+            TransportMode::Quic => 0,
+        };
         let mut sync_join_set = Vec::with_capacity(sync_lane_count);
         for _ in 0..sync_lane_count {
             let token = self.auth_token.clone();
@@ -1264,18 +2060,40 @@ impl NetPool {
         }
 
         let mut join_set = Vec::with_capacity(self.data_conn_count);
-        for _ in 0..self.data_conn_count {
+        for slot_idx in 0..self.data_conn_count {
             let token = self.auth_token.clone();
             let target = ack.target_name.clone();
             let sid = ack.session_id;
             let stats_d = Arc::clone(&self.stats);
-            let on_d = Arc::clone(&on_disc);
+            let pool_w = Arc::downgrade(self);
+            let on_slot_disc: Arc<dyn Fn(u64, &str) + Send + Sync> =
+                Arc::new(move |chan_id: u64, reason: &str| {
+                    if let Some(p) = pool_w.upgrade() {
+                        p.handle_data_slot_disconnect(new_gen, slot_idx, Some(chan_id), reason);
+                    }
+                });
+            let q_conn = quic_pair.as_ref().map(|(_, c)| c.clone());
             join_set.push(tokio::spawn(async move {
-                let s = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| RpcError::Disconnected("data connect timeout".into()))?
-                    .map_err(|e| RpcError::Disconnected(format!("data connect failed: {e}")))?;
-                let ch = TcpChannel::from_stream(s, None, stats_d, on_d);
+                let ch = match q_conn {
+                    Some(conn) => {
+                        let (send, recv) = tokio::time::timeout(connect_timeout, conn.open_bi())
+                            .await
+                            .map_err(|_| RpcError::Disconnected("QUIC data open_bi timeout".into()))?
+                            .map_err(|e| {
+                                RpcError::Disconnected(format!("QUIC data open_bi failed: {e}"))
+                            })?;
+                        TcpChannel::from_io(recv, send, None, stats_d, on_slot_disc)
+                    }
+                    None => {
+                        let s = tokio::time::timeout(connect_timeout, TcpStream::connect(addr))
+                            .await
+                            .map_err(|_| RpcError::Disconnected("data connect timeout".into()))?
+                            .map_err(|e| {
+                                RpcError::Disconnected(format!("data connect failed: {e}"))
+                            })?;
+                        TcpChannel::from_stream(s, None, stats_d, on_slot_disc)
+                    }
+                };
                 match ch
                     .call(
                         Request::Hello(HelloReq {
@@ -1307,21 +2125,29 @@ impl NetPool {
             }));
         }
 
-        let mut data_conns = Vec::with_capacity(self.data_conn_count);
+        let mut data_slots = Vec::with_capacity(self.data_conn_count);
         for j in join_set {
             match j.await {
-                Ok(Ok(ch)) => data_conns.push(ch),
+                Ok(Ok(ch)) => data_slots.push(DataSlot::new(ch)),
                 Ok(Err(e)) => {
                     control.shutdown("data pool setup failed");
-                    for c in data_conns {
-                        c.shutdown("data pool setup failed");
+                    for s in data_slots {
+                        s.shutdown("data pool setup failed");
+                    }
+                    if let Some((ref ep, ref conn)) = quic_pair {
+                        conn.close(quinn::VarInt::from_u32(0), b"data setup failed");
+                        ep.close(quinn::VarInt::from_u32(0), b"data setup failed");
                     }
                     return Err(e);
                 }
                 Err(e) => {
                     control.shutdown("data task panicked");
-                    for c in data_conns {
-                        c.shutdown("data task panicked");
+                    for s in data_slots {
+                        s.shutdown("data task panicked");
+                    }
+                    if let Some((ref ep, ref conn)) = quic_pair {
+                        conn.close(quinn::VarInt::from_u32(0), b"data task panicked");
+                        ep.close(quinn::VarInt::from_u32(0), b"data task panicked");
                     }
                     return Err(RpcError::Disconnected(format!("data task join error: {e}")));
                 }
@@ -1334,8 +2160,8 @@ impl NetPool {
                 Ok(Ok(lane)) => sync_lanes.push(lane),
                 Ok(Err(e)) => {
                     control.shutdown("sync lane setup failed");
-                    for c in data_conns {
-                        c.shutdown("sync lane setup failed");
+                    for s in data_slots {
+                        s.shutdown("sync lane setup failed");
                     }
                     for l in &sync_lanes {
                         l.shutdown();
@@ -1344,8 +2170,8 @@ impl NetPool {
                 }
                 Err(e) => {
                     control.shutdown("sync lane task panicked");
-                    for c in data_conns {
-                        c.shutdown("sync lane setup failed");
+                    for s in data_slots {
+                        s.shutdown("sync lane setup failed");
                     }
                     for l in &sync_lanes {
                         l.shutdown();
@@ -1363,11 +2189,15 @@ impl NetPool {
             Ok(resp) => resp,
             Err(e) => {
                 control.shutdown("meta tree fetch failed");
-                for c in data_conns {
-                    c.shutdown("meta tree fetch failed");
+                for s in data_slots {
+                    s.shutdown("meta tree fetch failed");
                 }
                 for l in &sync_lanes {
                     l.shutdown();
+                }
+                if let Some((ref ep, ref conn)) = quic_pair {
+                    conn.close(quinn::VarInt::from_u32(0), b"meta tree failed");
+                    ep.close(quinn::VarInt::from_u32(0), b"meta tree failed");
                 }
                 return Err(e);
             }
@@ -1382,15 +2212,33 @@ impl NetPool {
             _ => None,
         };
 
-        if self.shutdown_flag.load(Ordering::Acquire) != 0 {
-            control.shutdown("client shutting down during connect");
-            for c in data_conns {
-                c.shutdown("client shutting down during connect");
+        let quic_alive = quic_pair
+            .as_ref()
+            .map(|(_, c)| c.close_reason().is_none())
+            .unwrap_or(true);
+        let live_lanes = data_slots
+            .iter()
+            .filter(|s| s.get_live().is_some())
+            .count();
+        if self.shutdown_flag.load(Ordering::Acquire) != 0
+            || control.is_closed()
+            || !quic_alive
+            || live_lanes == 0
+        {
+            control.shutdown("session closed before publish");
+            for s in data_slots {
+                s.shutdown("session closed before publish");
             }
             for l in &sync_lanes {
                 l.shutdown();
             }
-            return Err(RpcError::Disconnected("client shutting down".into()));
+            if let Some((ref ep, ref conn)) = quic_pair {
+                conn.close(quinn::VarInt::from_u32(0), b"closed before publish");
+                ep.close(quinn::VarInt::from_u32(0), b"closed before publish");
+            }
+            return Err(RpcError::Disconnected(
+                "session transport closed before publish".into(),
+            ));
         }
 
         // Invoke ready callback FIRST while `event_router` is still buffering, so `MetaTree`
@@ -1405,14 +2253,25 @@ impl NetPool {
         // and switch the Control router to live streaming under one mutex.
         event_router.flush_and_go_live(snap_seq, self.event_tx.clone());
 
-        // 6. Start 1s PING/PONG heartbeat task (bounded to detect SIGSTOP black-holes well under 3s;
-        // first probe fires after 100ms so GUI RTT telemetry populates immediately).
+        // 6. Start PING/PONG heartbeat task (LAN: crisp <=1.8s single-miss detection;
+        // WAN/QUIC: scaled timeout + 3 consecutive timeout tolerance so jitter spikes don't flap).
+        let control_timeout_misses = Arc::new(AtomicU32::new(0));
         let hb_control = Arc::clone(&control);
         let hb_pool = Arc::downgrade(self);
         let hb_stats = Arc::clone(&self.stats);
-        let hb_interval =
-            Duration::from_millis((self.rpc_timeout.as_millis() as u64 / 3).clamp(250, 1000));
-        let hb_timeout = self.rpc_timeout.min(Duration::from_millis(1800));
+        let hb_misses = Arc::clone(&control_timeout_misses);
+        let is_wan = self.transport_opts.is_wan_like();
+        let hb_interval = if is_wan {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis((self.rpc_timeout.as_millis() as u64 / 3).clamp(250, 1000))
+        };
+        let hb_timeout = if is_wan {
+            (self.rpc_timeout / 2).clamp(Duration::from_secs(3), Duration::from_secs(8))
+        } else {
+            self.rpc_timeout.min(Duration::from_millis(1800))
+        };
+        let max_timeout_misses: u32 = if is_wan { 3 } else { 1 };
         let heartbeat = tokio::spawn(async move {
             let start = Instant::now();
             let mut seq = 1u64;
@@ -1440,6 +2299,7 @@ impl NetPool {
                 seq = seq.wrapping_add(1);
                 match res {
                     Ok(Response::Pong(_)) => {
+                        hb_misses.store(0, Ordering::Release);
                         hb_stats.set_rtt_us(ping_t0.elapsed().as_micros() as u64);
                     }
                     Ok(other) => {
@@ -1450,6 +2310,24 @@ impl NetPool {
                             );
                         }
                         return;
+                    }
+                    Err(RpcError::Timeout(ref msg)) if !hb_control.is_closed() => {
+                        let misses = hb_misses.fetch_add(1, Ordering::AcqRel) + 1;
+                        if misses >= max_timeout_misses {
+                            if let Some(p) = hb_pool.upgrade() {
+                                p.trip_circuit(
+                                    new_gen,
+                                    &format!("heartbeat timed out {misses}x: {msg}"),
+                                );
+                            }
+                            return;
+                        }
+                        tracing::warn!(
+                            misses,
+                            max_timeout_misses,
+                            error = %msg,
+                            "WAN heartbeat probe timed out; tolerating transient jitter"
+                        );
                     }
                     Err(e) => {
                         if let Some(p) = hb_pool.upgrade() {
@@ -1466,18 +2344,30 @@ impl NetPool {
             session_id: ack.session_id,
             server_epoch: ack.server_epoch,
             capabilities: ack.capabilities,
+            resolved_addr: addr,
+            resolved_target: ack.target_name.clone(),
+            quic: quic_pair,
             control,
-            data_conns,
+            data_slots,
             sync_lanes,
             heartbeat,
+            shutting_down: AtomicBool::new(false),
+            rebuild_tasks: Mutex::new(Vec::new()),
+            control_timeout_misses,
         });
 
         let replaced = {
             let mut sess_g = self.session.write();
-            if self.shutdown_flag.load(Ordering::Acquire) != 0 {
+            // C6: Verify control + QUIC + data lanes are still alive right before publishing!
+            if self.shutdown_flag.load(Ordering::Acquire) != 0
+                || !active.is_transport_alive()
+                || active.live_data_count() == 0
+            {
                 drop(sess_g);
-                active.shutdown("client shutting down during connect");
-                return Err(RpcError::Disconnected("client shutting down".into()));
+                active.shutdown("session closed before publish");
+                return Err(RpcError::Disconnected(
+                    "session closed before publish".into(),
+                ));
             }
             let old = sess_g.replace(active);
             self.circuit_state
@@ -1561,13 +2451,26 @@ pub async fn probe_list_targets(
     auth_token: &str,
     timeout: Duration,
 ) -> Result<ListTargetsResp, RpcError> {
+    probe_list_targets_with_transport(
+        server_addr,
+        auth_token,
+        TransportMode::Tcp,
+        &QuicClientOptions::default(),
+        timeout,
+    )
+    .await
+}
+
+/// Standalone TCP or QUIC (TLS 1.3) `LIST_TARGETS` probe.
+pub async fn probe_list_targets_with_transport(
+    server_addr: &str,
+    auth_token: &str,
+    transport: TransportMode,
+    quic_opts: &QuicClientOptions,
+    timeout: Duration,
+) -> Result<ListTargetsResp, RpcError> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let addr = resolve_addr(server_addr, timeout).await?;
-    let mut stream = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
-        .await
-        .map_err(|_| RpcError::Disconnected("list-targets connect timeout".into()))?
-        .map_err(|e| RpcError::Disconnected(format!("list-targets connect failed: {e}")))?;
-    configure_tcp_socket(&stream);
+    let addrs = resolve_addrs(server_addr, timeout).await?;
 
     let frame = Request::ListTargets(ListTargetsReq {
         auth_token: auth_token.to_string(),
@@ -1575,15 +2478,100 @@ pub async fn probe_list_targets(
     .encode_frame(1, false)
     .map_err(|e| RpcError::Protocol(format!("list-targets encode failed: {e}")))?;
 
-    tokio::time::timeout_at(deadline, frame.write_async(&mut stream))
-        .await
-        .map_err(|_| RpcError::Disconnected("list-targets write timeout".into()))?
-        .map_err(|e| RpcError::Disconnected(format!("list-targets write failed: {e}")))?;
-
-    let resp_frame = tokio::time::timeout_at(deadline, WireFrame::read_async(&mut stream))
-        .await
-        .map_err(|_| RpcError::Disconnected("list-targets read timeout".into()))?
-        .map_err(|e| RpcError::Disconnected(format!("list-targets read failed: {e}")))?;
+    let total_addrs = addrs.len();
+    let resp_frame = match transport {
+        TransportMode::Tcp => {
+            let mut stream_opt = None;
+            let mut last_err = RpcError::Disconnected("no resolved addresses".into());
+            for (i, addr) in addrs.into_iter().enumerate() {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    last_err = RpcError::Disconnected("list-targets connect timeout".into());
+                    break;
+                }
+                let step = (rem / (total_addrs - i) as u32)
+                    .max(Duration::from_millis(400))
+                    .min(rem);
+                match tokio::time::timeout(step, TcpStream::connect(addr)).await {
+                    Ok(Ok(s)) => {
+                        stream_opt = Some(s);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err =
+                            RpcError::Disconnected(format!("list-targets connect failed: {e}"));
+                    }
+                    Err(_) => {
+                        last_err = RpcError::Disconnected("list-targets connect timeout".into());
+                    }
+                }
+            }
+            let mut stream = match stream_opt {
+                Some(s) => s,
+                None => return Err(last_err),
+            };
+            configure_tcp_socket(&stream);
+            tokio::time::timeout_at(deadline, frame.write_async(&mut stream))
+                .await
+                .map_err(|_| RpcError::Disconnected("list-targets write timeout".into()))?
+                .map_err(|e| RpcError::Disconnected(format!("list-targets write failed: {e}")))?;
+            tokio::time::timeout_at(deadline, WireFrame::read_async(&mut stream))
+                .await
+                .map_err(|_| RpcError::Disconnected("list-targets read timeout".into()))?
+                .map_err(|e| RpcError::Disconnected(format!("list-targets read failed: {e}")))?
+        }
+        TransportMode::Quic => {
+            let mut quic_opt = None;
+            let mut last_err = RpcError::Disconnected("no resolved addresses".into());
+            for (i, addr) in addrs.into_iter().enumerate() {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    last_err = RpcError::Disconnected("QUIC list-targets connect timeout".into());
+                    break;
+                }
+                let step = (rem / (total_addrs - i) as u32)
+                    .max(Duration::from_millis(500))
+                    .min(rem);
+                match connect_quic(addr, server_addr, quic_opts, step).await {
+                    Ok(pair) => {
+                        quic_opt = Some(pair);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
+            }
+            let (ep, conn) = match quic_opt {
+                Some(p) => p,
+                None => return Err(last_err),
+            };
+            let (mut send, mut recv) = tokio::time::timeout_at(deadline, conn.open_bi())
+                .await
+                .map_err(|_| RpcError::Disconnected("QUIC list-targets stream timeout".into()))?
+                .map_err(|e| {
+                    RpcError::Disconnected(format!("QUIC list-targets open_bi failed: {e}"))
+                })?;
+            tokio::time::timeout_at(deadline, async {
+                frame.write_async(&mut send).await?;
+                send.flush().await.map_err(lanfs_proto::ProtoError::Io)?;
+                Ok::<(), lanfs_proto::ProtoError>(())
+            })
+            .await
+            .map_err(|_| RpcError::Disconnected("QUIC list-targets write timeout".into()))?
+            .map_err(|e| RpcError::Disconnected(format!("QUIC list-targets write failed: {e}")))?;
+            let rf = tokio::time::timeout_at(deadline, WireFrame::read_async(&mut recv))
+                .await
+                .map_err(|_| RpcError::Disconnected("QUIC list-targets read timeout".into()))?
+                .map_err(|e| {
+                    RpcError::Disconnected(format!("QUIC list-targets read failed: {e}"))
+                })?;
+            let _ = send.finish();
+            conn.close(quinn::VarInt::from_u32(0), b"probe done");
+            ep.close(quinn::VarInt::from_u32(0), b"probe done");
+            rf
+        }
+    };
 
     match DecodedFrame::decode(&resp_frame)
         .map_err(|e| RpcError::Protocol(format!("list-targets decode failed: {e}")))?
@@ -1602,15 +2590,93 @@ pub async fn probe_list_targets(
     }
 }
 
-async fn resolve_addr(addr_str: &str, timeout: Duration) -> Result<SocketAddr, RpcError> {
+enum SyncPReadOutcome {
+    Done(Result<(usize, u64, bool), RpcError>),
+    RetryableTransportErr(String),
+}
+
+async fn resolve_addrs(addr_str: &str, timeout: Duration) -> Result<Vec<SocketAddr>, RpcError> {
     if let Ok(sa) = addr_str.parse::<SocketAddr>() {
-        return Ok(sa);
+        return Ok(vec![sa]);
     }
-    let mut addrs = tokio::time::timeout(timeout, tokio::net::lookup_host(addr_str))
+    let addrs: Vec<SocketAddr> = tokio::time::timeout(timeout, tokio::net::lookup_host(addr_str))
         .await
         .map_err(|_| RpcError::Disconnected("dns lookup timeout".into()))?
-        .map_err(|e| RpcError::Disconnected(format!("dns lookup failed: {e}")))?;
-    addrs
-        .next()
-        .ok_or_else(|| RpcError::Disconnected(format!("no address resolved for {addr_str}")))
+        .map_err(|e| RpcError::Disconnected(format!("dns lookup failed: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(RpcError::Disconnected(format!(
+            "no address resolved for {addr_str}"
+        )));
+    }
+    Ok(addrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn data_slot_chan_id_blocks_stale_disconnect_and_call_encoded_cancel_cleans_pending_c5_c13() {
+        // C5: DataSlot::clear_if_same ignores stale chan_id once replacement channel is installed.
+        let (a_client, _a_server) = tokio::io::duplex(4096);
+        let (a_r, a_w) = tokio::io::split(a_client);
+        let stats = Arc::new(ClientStats::new("test".into()));
+        let ch1 = TcpChannel::from_io(a_r, a_w, None, Arc::clone(&stats), Arc::new(|_, _| {}));
+        let id1 = ch1.chan_id();
+
+        let (b_client, _b_server) = tokio::io::duplex(4096);
+        let (b_r, b_w) = tokio::io::split(b_client);
+        let ch2 = TcpChannel::from_io(b_r, b_w, None, Arc::clone(&stats), Arc::new(|_, _| {}));
+        let id2 = ch2.chan_id();
+        assert_ne!(id1, id2);
+
+        let slot = DataSlot::new(Arc::clone(&ch1));
+        // Replace ch1 with ch2 in the same slot
+        *slot.channel.write() = Some(Arc::clone(&ch2));
+        // Delayed disconnect from ch1 MUST NOT clear ch2!
+        assert!(!slot.clear_if_same(Some(id1), "stale ch1 EOF"));
+        assert_eq!(slot.get_live().expect("ch2 must remain live").chan_id(), id2);
+        // Disconnect from ch2 DOES clear ch2
+        assert!(slot.clear_if_same(Some(id2), "ch2 EOF"));
+        assert!(slot.get_live().is_none());
+
+        // C13: Cancelling a pending `call_encoded` future removes `req_id` from `pending` via Drop guard.
+        let (c_client, _c_server) = tokio::io::duplex(4096);
+        let (c_r, c_w) = tokio::io::split(c_client);
+        let ch3 = TcpChannel::from_io(c_r, c_w, None, Arc::clone(&stats), Arc::new(|_, _| {}));
+        {
+            let fut = ch3.call(
+                Request::Ping(PingReq {
+                    timestamp_ns: 1,
+                    seq: 1,
+                }),
+                false,
+                Duration::from_secs(10),
+            );
+            // Poll once then cancel/drop immediately via short timeout
+            let _ = tokio::time::timeout(Duration::from_millis(20), fut).await;
+        }
+        assert_eq!(
+            ch3.pending.len(),
+            0,
+            "cancelled call_encoded future must clean up its pending map entry"
+        );
+
+        // C13: Calling on a closed channel fails fast without hanging
+        ch3.shutdown("test close");
+        let err = ch3
+            .call(
+                Request::Ping(PingReq {
+                    timestamp_ns: 2,
+                    seq: 2,
+                }),
+                false,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RpcError::Disconnected(_)));
+        ch1.shutdown("cleanup");
+    }
 }

@@ -20,6 +20,7 @@ VERSION="${LANFS_VERSION:-latest}"
 BIND_ADDR="${LANFS_BIND:-0.0.0.0:7700}"
 FROM_SOURCE="${LANFS_FROM_SOURCE:-0}"
 BIN_PATH="/usr/local/bin/lanfs-server"
+CLI_BIN_PATH="/usr/local/bin/lanfs"
 CFG_DIR="/etc/lanfs"
 CFG_PATH="${CFG_DIR}/config.json"
 SERVICE_PATH="/etc/systemd/system/lanfs-server.service"
@@ -36,7 +37,7 @@ fi
 if [[ "${1:-}" == "--uninstall" ]]; then
     log_info "正在停止并卸载 lanfs-server 服务..."
     systemctl disable --now lanfs-server.service 2>/dev/null || true
-    rm -f "${SERVICE_PATH}" "${BIN_PATH}"
+    rm -f "${SERVICE_PATH}" "${BIN_PATH}" "${CLI_BIN_PATH}"
     systemctl daemon-reload 2>/dev/null || true
     log_info "已卸载二进制与 systemd 服务（保留配置文件 ${CFG_PATH}，如需彻底清除请手动删除）。"
     exit 0
@@ -105,6 +106,9 @@ install_binary_from_release() {
         return 1
     fi
     install -m 0755 "${TMP_DIR}/lanfs-server" "${BIN_PATH}"
+    if [[ -f "${TMP_DIR}/lanfs" ]]; then
+        install -m 0755 "${TMP_DIR}/lanfs" "${CLI_BIN_PATH}"
+    fi
     return 0
 }
 
@@ -126,13 +130,16 @@ install_binary_from_source() {
     git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_DIR}/src"
     CARGO_TARGET_DIR="${TMP_DIR}/target" cargo build --release --manifest-path "${TMP_DIR}/src/Cargo.toml" -p lanfs-server
     install -m 0755 "${TMP_DIR}/target/release/lanfs-server" "${BIN_PATH}"
+    if [[ -f "${TMP_DIR}/target/release/lanfs" ]]; then
+        install -m 0755 "${TMP_DIR}/target/release/lanfs" "${CLI_BIN_PATH}"
+    fi
 }
 
 if ! install_binary_from_release; then
     install_binary_from_source
 fi
 
-log_info "已安装服务端可执行文件 -> ${BIN_PATH}"
+log_info "已安装服务端与状态工具 -> ${BIN_PATH} / ${CLI_BIN_PATH}"
 
 # 检测默认归属用户 UID/GID 与默认导出目录
 DETECT_USER="${SUDO_USER:-}"
@@ -185,8 +192,14 @@ else
 
     cat > "${CFG_PATH}" <<EOF
 {
-  "_comment": "LanFS 服务端配置文件 (Mode A 透明目录导出 + fanotify 实时同步)。修改后执行 sudo systemctl restart lanfs-server 生效。",
+  "_comment": "LanFS 服务端配置文件 (Mode A 透明目录导出 + fanotify 实时同步 + QUIC TLS 1.3/BBR)。修改后执行 sudo systemctl restart lanfs-server 生效。",
   "bind": "${BIND_ADDR}",
+  "quic_enabled": true,
+  "tls_cert": "/etc/lanfs/cert.pem",
+  "tls_key": "/etc/lanfs/key.pem",
+  "admin_socket": "/run/lanfs/admin.sock",
+  "admin_socket_mode": "0660",
+  "admin_socket_group": "adm",
   "token": "${GENERATED_TOKEN}",
   "allow_unauthenticated": ${ALLOW_UNAUTH},
   "io_threads": 16,
@@ -259,6 +272,7 @@ else
     printf "  配置状态   : 已沿用现有配置文件\n"
 fi
 printf "\n  常用运维命令:\n"
+printf "    状态监控 : lanfs -status  (或 lanfs -status -w 动态刷新)\n"
 printf "    编辑配置 : sudo nano %s\n" "${CFG_PATH}"
 printf "    重启服务 : sudo systemctl restart lanfs-server\n"
 printf "    实时日志 : sudo journalctl -u lanfs-server -f\n"

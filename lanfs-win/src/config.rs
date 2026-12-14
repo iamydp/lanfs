@@ -1,5 +1,29 @@
 use clap::{Parser, ValueEnum};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum NetworkProfile {
+    /// Local gigabit/2.5G LAN: crisp 2-3s fast-fail, 8 MiB per-file write pipeline, 1 MiB read-ahead.
+    #[default]
+    #[value(name = "lan")]
+    Lan,
+    /// Tailscale / WAN / lossy link: 1 MiB per-file write pacing (prevents low-upload self-timeout),
+    /// 2 MiB read-ahead, adaptive PWrite LZ4 compression, and 3-miss WAN heartbeat tolerance.
+    #[value(name = "wan")]
+    Wan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+pub enum TransportMode {
+    /// Plain TCP multi-stream (best for trusted LAN or inside Tailscale/WireGuard tunnels).
+    #[default]
+    #[value(name = "tcp")]
+    Tcp,
+    /// QUIC over UDP with mandatory TLS 1.3 encryption, built-in userspace BBR congestion control,
+    /// native stream multiplexing, and 100% immunity to middlebox TCP RST injection.
+    #[value(name = "quic")]
+    Quic,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WriteMode {
     /// Pipeline writes asynchronously and flush/ACK on Flush/Cleanup/Close (fast, close-to-open consistent).
@@ -46,7 +70,27 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub list_targets: bool,
 
-    /// Number of persistent pipelined TCP data connections
+    /// Network optimization profile: `lan` (low-latency LAN) or `wan` (Tailscale / public WAN)
+    #[arg(long, value_enum, default_value_t = NetworkProfile::Lan)]
+    pub network_profile: NetworkProfile,
+
+    /// Transport protocol: `tcp` (plain TCP) or `quic` (QUIC UDP + TLS 1.3 + built-in BBR)
+    #[arg(long, value_enum, default_value_t = TransportMode::Tcp)]
+    pub transport: TransportMode,
+
+    /// Pinned SHA-256 leaf certificate fingerprint (64 hex chars, optional ':' separators) for QUIC TLS 1.3
+    #[arg(long, default_value = "")]
+    pub tls_fingerprint: String,
+
+    /// Optional TLS SNI server name override for QUIC (defaults to host from --server)
+    #[arg(long, default_value = "")]
+    pub tls_server_name: String,
+
+    /// Explicitly skip QUIC TLS certificate CA/fingerprint verification (testing only!)
+    #[arg(long, default_value_t = false)]
+    pub tls_insecure: bool,
+
+    /// Number of persistent pipelined TCP data connections (or QUIC multiplexed data streams)
     #[arg(long, default_value_t = 6)]
     pub data_conns: usize,
 
@@ -116,7 +160,47 @@ impl Config {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self.target = self.target.trim().to_string();
+        self.tls_fingerprint = self.tls_fingerprint.trim().to_string();
+        self.tls_server_name = self.tls_server_name.trim().to_string();
         self
+    }
+
+    pub fn is_wan_like(&self) -> bool {
+        self.network_profile == NetworkProfile::Wan || self.transport == TransportMode::Quic
+    }
+
+    /// Returns `(global_inflight_limit, per_file_inflight_limit)` in bytes for `WriteTracker`.
+    /// LAN uses 32/8 MiB to saturate 2.5G+; WAN/QUIC paces to 4/1 MiB to eliminate upload bufferbloat timeouts.
+    pub fn write_limits(&self) -> (usize, usize) {
+        if self.is_wan_like() {
+            (4 * 1024 * 1024, 1024 * 1024)
+        } else {
+            (32 * 1024 * 1024, 8 * 1024 * 1024)
+        }
+    }
+
+    /// Maximum single async `PWrite` chunk length bounded by per-file limit, global limit, and
+    /// protocol `MAX_PWRITE_LEN` so `WriteTracker::begin_async_write` can never deadlock or bypass pacing.
+    pub fn max_async_write_chunk(&self) -> usize {
+        let (global_lim, per_file_lim) = self.write_limits();
+        per_file_lim
+            .min(global_lim)
+            .min(lanfs_proto::MAX_PWRITE_LEN as usize)
+            .max(1)
+    }
+
+    /// Number of 256 KiB read-ahead chunks pipelined ahead on sequential large-file reads.
+    pub fn readahead_chunks(&self) -> u64 {
+        if self.is_wan_like() {
+            8
+        } else {
+            4
+        }
+    }
+
+    /// Enable adaptive LZ4 compression on compressible `PWrite` chunks over WAN/QUIC links.
+    pub fn compress_writes(&self) -> bool {
+        self.is_wan_like()
     }
 
     pub fn dir_pack_max_bytes(&self) -> u32 {

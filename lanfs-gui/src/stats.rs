@@ -1,3 +1,4 @@
+use crate::config::{NetworkProfile, TransportMode};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 
@@ -162,6 +163,7 @@ pub struct MountRuntime {
     pub pid: Option<u32>,
     pub resolved_target: String,
     pub read_only: bool,
+    pub active_transport: Option<(NetworkProfile, TransportMode)>,
     pub stats: LanfsStatsLine,
     pub history: HistoryRing,
     pub last_error: String,
@@ -193,6 +195,7 @@ impl MountRuntime {
     pub fn mark_stopped(&mut self, error: Option<String>) {
         self.pid = None;
         self.stopping = false;
+        self.active_transport = None;
         self.stats.rx_bps = 0;
         self.stats.tx_bps = 0;
         self.stats.iops = 0;
@@ -410,6 +413,44 @@ pub fn format_uptime(secs: u64) -> String {
     }
 }
 
+/// Formats the compact protocol/network badge shown in Tab 1 & Tab 2 (G12).
+pub fn format_transport_badge(
+    np: NetworkProfile,
+    tr: TransportMode,
+    pending_restart: bool,
+) -> Option<String> {
+    let base = match (tr, np) {
+        (TransportMode::Quic, NetworkProfile::Wan) => "QUIC·弱网",
+        (TransportMode::Quic, NetworkProfile::Lan) => "QUIC",
+        (TransportMode::Tcp, NetworkProfile::Wan) => "弱网",
+        (TransportMode::Tcp, NetworkProfile::Lan) => {
+            if pending_restart {
+                "TCP"
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(if pending_restart {
+        format!("[{base}·待生效]")
+    } else {
+        format!("[{base}]")
+    })
+}
+
+/// Formats the server cell with its active (or saved when stopped) transport/profile badge (G12).
+pub fn format_server_with_transport(
+    server: &str,
+    np: NetworkProfile,
+    tr: TransportMode,
+    pending_restart: bool,
+) -> String {
+    match format_transport_badge(np, tr, pending_restart) {
+        Some(tag) => format!("{server} {tag}"),
+        None => server.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +489,41 @@ mod tests {
             store.logs.push("12:00:00", "INFO", &format!("line {i}"));
         }
         assert_eq!(store.logs.len(), MAX_LOG_LINES);
+    }
+
+    #[test]
+    fn active_transport_tracks_running_session_and_clears_on_stop_g12() {
+        let mut rt = MountRuntime::default();
+        assert_eq!(rt.active_transport, None);
+        rt.state = MountState::Connecting;
+        rt.active_transport = Some((NetworkProfile::Wan, TransportMode::Quic));
+        assert_eq!(
+            rt.active_transport,
+            Some((NetworkProfile::Wan, TransportMode::Quic))
+        );
+        rt.mark_stopped(None);
+        assert_eq!(rt.state, MountState::Stopped);
+        assert_eq!(rt.active_transport, None);
+
+        assert_eq!(
+            format_server_with_transport("100.64.0.1:7700", NetworkProfile::Wan, TransportMode::Quic, false),
+            "100.64.0.1:7700 [QUIC·弱网]"
+        );
+        assert_eq!(
+            format_server_with_transport("100.64.0.1:7700", NetworkProfile::Lan, TransportMode::Quic, true),
+            "100.64.0.1:7700 [QUIC·待生效]"
+        );
+        assert_eq!(
+            format_server_with_transport("192.168.0.250:7700", NetworkProfile::Lan, TransportMode::Tcp, false),
+            "192.168.0.250:7700"
+        );
+        assert_eq!(
+            format_server_with_transport("192.168.0.250:7700", NetworkProfile::Lan, TransportMode::Tcp, true),
+            "192.168.0.250:7700 [TCP·待生效]"
+        );
+        assert_eq!(
+            format_server_with_transport("100.64.0.1:7700", NetworkProfile::Wan, TransportMode::Tcp, false),
+            "100.64.0.1:7700 [弱网]"
+        );
     }
 }

@@ -239,6 +239,7 @@ impl Supervisor {
             rt.pid = Some(pid);
             rt.stopping = false;
             rt.last_error.clear();
+            rt.active_transport = Some((profile.network_profile, profile.transport));
             rt.stats.server = profile.server.clone();
             rt.stats.target = profile.target.clone();
             rt.stats.mount = profile.mount.clone();
@@ -246,11 +247,13 @@ impl Supervisor {
                 &local_time_hms(),
                 "INFO",
                 &format!(
-                    "正在挂载 [{}] -> {} ({} / 目标:{}, 缓存:{}, PID={})",
+                    "正在挂载 [{}] -> {} ({} / 目标:{}, 协议:{}/{}, 缓存:{}, PID={})",
                     profile.name,
                     profile.mount,
                     profile.server,
                     profile.display_target(),
+                    profile.transport.as_cli_str(),
+                    profile.network_profile.as_cli_str(),
                     profile.cache_mode.as_cli_str(),
                     pid
                 ),
@@ -462,7 +465,7 @@ impl Supervisor {
             st.logs.push(
                 &local_time_hms(),
                 "INFO",
-                &format!("正在优雅卸载 [{name}] (发送 CTRL_BREAK_EVENT 到 PID={pid})..."),
+                &format!("正在安全卸载 [{name}] (PID={pid})..."),
             );
         }
         Self::notify_ui(&self.notify_hwnd, &self.dirty_posted);
@@ -486,7 +489,7 @@ impl Supervisor {
                     store.lock().logs.push(
                         &local_time_hms(),
                         "WARN",
-                        &format!("[{name_owned}] 优雅卸载超时，已强制结束进程 (PID={pid})"),
+                        &format!("[{name_owned}] 安全卸载超时，已强制结束进程 (PID={pid})"),
                     );
                     Self::notify_ui(&notify, &dirty);
                 }

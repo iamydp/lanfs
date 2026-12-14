@@ -1,20 +1,29 @@
 #![cfg(windows)]
 
 use crate::icons::{create_xp_drive_icon, IconBadge};
-use crate::win32_util::{scale, to_wide, OwnedBrush, OwnedFont, OwnedIcon, OwnedPen};
+use crate::win32_util::{get_window_text, scale, to_wide, OwnedBrush, OwnedFont, OwnedIcon, OwnedPen};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DrawEdge, DrawFocusRect, DrawTextW, FillRect,
-    GetStockObject, GetTextExtentPoint32W, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DrawEdge, DrawFocusRect, DrawTextW,
+    EndPaint, FillRect, FrameRect, GetStockObject, GetTextExtentPoint32W, GetWindowDC, LineTo,
+    MapWindowPoints, MoveToEx, RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkMode,
     SetDCBrushColor, SetTextColor, BACKGROUND_MODE, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DC_BRUSH, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, EDGE_SUNKEN, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HGDIOBJ,
-    NULL_BRUSH, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    DC_BRUSH, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, EDGE_SUNKEN, FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH,
+    HDC, HGDIOBJ, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_FRAME,
+    RDW_INVALIDATE, RDW_UPDATENOW, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL, HICON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetClientRect, GetWindowRect, SendMessageW, BM_GETCHECK, DI_NORMAL, HICON,
+    WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT, WM_SETFOCUS,
+};
 
 #[inline]
 pub const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -38,6 +47,10 @@ pub struct ThemePalette {
     pub sheet_bg: COLORREF,
     pub panel_alt: COLORREF,
     pub input_bg: COLORREF,
+    pub input_disabled_bg: COLORREF,
+    pub input_disabled_text: COLORREF,
+    pub input_border: COLORREF,
+    pub input_disabled_border: COLORREF,
     pub log_bg: COLORREF,
     pub log_text: COLORREF,
     pub text: COLORREF,
@@ -104,6 +117,10 @@ pub const PALETTE_LIGHT: ThemePalette = ThemePalette {
     sheet_bg: rgb(0xFC, 0xFC, 0xFE),
     panel_alt: rgb(0xF5, 0xF4, 0xEE),
     input_bg: rgb(0xFF, 0xFF, 0xFF),
+    input_disabled_bg: rgb(0xF0, 0xEF, 0xE8),
+    input_disabled_text: rgb(0x76, 0x74, 0x6A),
+    input_border: rgb(0x7F, 0x9D, 0xB9),
+    input_disabled_border: rgb(0xC6, 0xC4, 0xB8),
     log_bg: rgb(0xFF, 0xFF, 0xFF),
     log_text: rgb(0x16, 0x16, 0x16),
     text: rgb(0x11, 0x11, 0x11),
@@ -165,6 +182,10 @@ pub const PALETTE_DARK: ThemePalette = ThemePalette {
     sheet_bg: rgb(0x24, 0x28, 0x30),
     panel_alt: rgb(0x2B, 0x30, 0x3A),
     input_bg: rgb(0x27, 0x2B, 0x33),
+    input_disabled_bg: rgb(0x1D, 0x20, 0x27),
+    input_disabled_text: rgb(0x7E, 0x88, 0x99),
+    input_border: rgb(0x46, 0x50, 0x64),
+    input_disabled_border: rgb(0x32, 0x38, 0x46),
     log_bg: rgb(0x19, 0x1C, 0x22),
     log_text: rgb(0xD9, 0xE2, 0xEC),
     text: rgb(0xE6, 0xEA, 0xF0),
@@ -222,6 +243,7 @@ pub const PALETTE_DARK: ThemePalette = ThemePalette {
 struct DynamicBrushes {
     sheet: OwnedBrush,
     input: OwnedBrush,
+    input_disabled: OwnedBrush,
     log: OwnedBrush,
 }
 
@@ -231,6 +253,7 @@ impl DynamicBrushes {
             Self {
                 sheet: OwnedBrush(CreateSolidBrush(p.sheet_bg)),
                 input: OwnedBrush(CreateSolidBrush(p.input_bg)),
+                input_disabled: OwnedBrush(CreateSolidBrush(p.input_disabled_bg)),
                 log: OwnedBrush(CreateSolidBrush(p.log_bg)),
             }
         }
@@ -338,6 +361,10 @@ impl ThemeResources {
 
     pub fn brush_input_handle(&self) -> HBRUSH {
         self.brushes.borrow().input.0
+    }
+
+    pub fn brush_input_disabled_handle(&self) -> HBRUSH {
+        self.brushes.borrow().input_disabled.0
     }
 
     pub fn brush_log_handle(&self) -> HBRUSH {
@@ -1096,5 +1123,409 @@ pub unsafe fn draw_xp_status_bar(
             HGDIOBJ(theme.font_small.0 .0),
             align | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
         );
+    }
+}
+
+// ============================================================================
+// Themed Edit & Checkbox Subclasses (G11: Crisp Luna & Royale Noir Disabled States)
+// ============================================================================
+
+const SUBCLASS_THEMED_EDIT_ID: usize = 7101;
+const SUBCLASS_THEMED_CHK_ID: usize = 7102;
+const EM_GETPASSWORDCHAR_U32: u32 = 0x00D2;
+const BM_SETSTATE_U32: u32 = 0x00F3;
+const BM_GETSTATE_U32: u32 = 0x00F2;
+const BM_SETCHECK_U32: u32 = 0x00F1;
+const BST_CHECKED_U32: usize = 1;
+const BST_PUSHED_U32: usize = 0x0004;
+const BST_FOCUS_U32: usize = 0x0008;
+const MK_LBUTTON_U32: usize = 0x0001;
+
+/// Attaches a WinXP Luna / Royale Noir theme-aware subclass to a single-line `EDIT` control
+/// so disabled states & borders never render with harsh classic white/gray system artifacts.
+pub unsafe fn subclass_themed_edit(hwnd: HWND, theme: Rc<ThemeResources>) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let raw = Rc::into_raw(theme);
+    if !SetWindowSubclass(hwnd, Some(edit_subclass_proc), SUBCLASS_THEMED_EDIT_ID, raw as usize)
+        .as_bool()
+    {
+        let _ = Rc::from_raw(raw);
+    }
+}
+
+/// Attaches a WinXP Luna / Royale Noir theme-aware subclass to a `BS_AUTOCHECKBOX` control
+/// so both enabled and disabled checkboxes render cleanly without Win32 `DSS_DISABLED` emboss halos.
+pub unsafe fn subclass_themed_checkbox(hwnd: HWND, theme: Rc<ThemeResources>) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let raw = Rc::into_raw(theme);
+    if !SetWindowSubclass(
+        hwnd,
+        Some(checkbox_subclass_proc),
+        SUBCLASS_THEMED_CHK_ID,
+        raw as usize,
+    )
+    .as_bool()
+    {
+        let _ = Rc::from_raw(raw);
+    }
+}
+
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let res = std::panic::catch_unwind(|| {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(edit_subclass_proc), uid);
+            if ref_data != 0 {
+                let _owned = Rc::from_raw(ref_data as *const ThemeResources);
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        if ref_data == 0 {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        let ptr = ref_data as *const ThemeResources;
+        Rc::increment_strong_count(ptr);
+        let theme = Rc::from_raw(ptr);
+
+        match msg {
+            WM_NCPAINT => {
+                paint_themed_edit_nc(hwnd, &theme);
+                LRESULT(0)
+            }
+            WM_ENABLE => {
+                let lr = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW,
+                );
+                lr
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                let lr = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_FRAME | RDW_INVALIDATE);
+                lr
+            }
+            WM_ERASEBKGND if !IsWindowEnabled(hwnd).as_bool() => {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                fill_solid(
+                    HDC(wparam.0 as *mut std::ffi::c_void),
+                    &rc,
+                    theme.palette().input_disabled_bg,
+                );
+                LRESULT(1)
+            }
+            WM_PAINT if !IsWindowEnabled(hwnd).as_bool() => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                paint_disabled_edit_client(hwnd, hdc, &theme);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT if !IsWindowEnabled(hwnd).as_bool() => {
+                paint_disabled_edit_client(hwnd, HDC(wparam.0 as *mut std::ffi::c_void), &theme);
+                LRESULT(0)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    });
+    res.unwrap_or_else(|_| DefSubclassProc(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn paint_themed_edit_nc(hwnd: HWND, theme: &ThemeResources) {
+    let mut rc_win = RECT::default();
+    let mut rc_cli = RECT::default();
+    if GetWindowRect(hwnd, &mut rc_win).is_err() || GetClientRect(hwnd, &mut rc_cli).is_err() {
+        return;
+    }
+    let w = rc_win.right - rc_win.left;
+    let h = rc_win.bottom - rc_win.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+
+    let mut pts = [
+        POINT {
+            x: rc_cli.left,
+            y: rc_cli.top,
+        },
+        POINT {
+            x: rc_cli.right,
+            y: rc_cli.bottom,
+        },
+    ];
+    let _ = MapWindowPoints(Some(hwnd), None, &mut pts);
+    let cl = (pts[0].x - rc_win.left).clamp(1, w);
+    let ct = (pts[0].y - rc_win.top).clamp(1, h);
+    let cr = (pts[1].x - rc_win.left).clamp(cl, w);
+    let cb = (pts[1].y - rc_win.top).clamp(ct, h);
+
+    let hdc = GetWindowDC(Some(hwnd));
+    if hdc.is_invalid() {
+        return;
+    }
+    let p = theme.palette();
+    let enabled = IsWindowEnabled(hwnd).as_bool();
+    let focused = GetFocus() == hwnd;
+    let border_col = if !enabled {
+        p.input_disabled_border
+    } else if focused {
+        p.btn_focus
+    } else {
+        p.input_border
+    };
+    let inner_col = if enabled {
+        p.input_bg
+    } else {
+        p.input_disabled_bg
+    };
+
+    // Fill the non-client ring inside the 1px outer frame using the active/disabled edit surface color.
+    let strips = [
+        RECT { left: 0, top: 0, right: w, bottom: ct },
+        RECT { left: 0, top: cb, right: w, bottom: h },
+        RECT { left: 0, top: ct, right: cl, bottom: cb },
+        RECT { left: cr, top: ct, right: w, bottom: cb },
+    ];
+    for s in &strips {
+        fill_solid(hdc, s, inner_col);
+    }
+
+    let frame_rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    let br = OwnedBrush(CreateSolidBrush(border_col));
+    let _ = FrameRect(hdc, &frame_rc, br.0);
+    let _ = ReleaseDC(Some(hwnd), hdc);
+}
+
+unsafe fn paint_disabled_edit_client(hwnd: HWND, hdc: HDC, theme: &ThemeResources) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let p = theme.palette();
+    fill_solid(hdc, &rc, p.input_disabled_bg);
+
+    let raw_text = get_window_text(hwnd);
+    if raw_text.is_empty() {
+        return;
+    }
+    let pw_ch = SendMessageW(hwnd, EM_GETPASSWORDCHAR_U32, Some(WPARAM(0)), Some(LPARAM(0))).0 as u32;
+    let display = if pw_ch != 0 {
+        let mask = char::from_u32(pw_ch).unwrap_or('●');
+        std::iter::repeat(mask)
+            .take(raw_text.chars().count())
+            .collect()
+    } else {
+        raw_text
+    };
+
+    let font_raw = SendMessageW(hwnd, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut std::ffi::c_void;
+    let font = if font_raw.is_null() {
+        HGDIOBJ(theme.font_normal.0 .0)
+    } else {
+        HGDIOBJ(font_raw)
+    };
+    let pad_x = scale(3, theme.dpi).max(2);
+    let trc = RECT {
+        left: rc.left + pad_x,
+        top: rc.top,
+        right: (rc.right - pad_x).max(rc.left + pad_x),
+        bottom: rc.bottom,
+    };
+    draw_text_line(
+        hdc,
+        &display,
+        &trc,
+        p.input_disabled_text,
+        font,
+        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_END_ELLIPSIS.0,
+    );
+}
+
+unsafe extern "system" fn checkbox_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let res = std::panic::catch_unwind(|| {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(checkbox_subclass_proc), uid);
+            if ref_data != 0 {
+                let _owned = Rc::from_raw(ref_data as *const ThemeResources);
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        if ref_data == 0 {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        let ptr = ref_data as *const ThemeResources;
+        Rc::increment_strong_count(ptr);
+        let theme = Rc::from_raw(ptr);
+
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                paint_themed_checkbox(hwnd, hdc, &theme);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                paint_themed_checkbox(hwnd, HDC(wparam.0 as *mut std::ffi::c_void), &theme);
+                LRESULT(0)
+            }
+            WM_ENABLE
+            | WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | BM_SETCHECK_U32
+            | BM_SETSTATE_U32 => {
+                let lr = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+                lr
+            }
+            WM_MOUSEMOVE if (wparam.0 & MK_LBUTTON_U32) != 0 => {
+                let lr = DefSubclassProc(hwnd, msg, wparam, lparam);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+                lr
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    });
+    res.unwrap_or_else(|_| DefSubclassProc(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn paint_themed_checkbox(hwnd: HWND, hdc: HDC, theme: &ThemeResources) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let p = theme.palette();
+    fill_solid(hdc, &rc, p.sheet_bg);
+
+    let enabled = IsWindowEnabled(hwnd).as_bool();
+    let checked = SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize
+        == BST_CHECKED_U32;
+    let btn_state =
+        SendMessageW(hwnd, BM_GETSTATE_U32, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize;
+    let pushed = (btn_state & BST_PUSHED_U32) != 0;
+    let focused = (btn_state & BST_FOCUS_U32) != 0;
+
+    let box_sz = scale(13, theme.dpi).max(13);
+    let box_y = rc.top + ((rc.bottom - rc.top - box_sz) / 2);
+    let box_rc = RECT {
+        left: rc.left + 1,
+        top: box_y,
+        right: rc.left + 1 + box_sz,
+        bottom: box_y + box_sz,
+    };
+
+    let box_bg = if !enabled {
+        p.input_disabled_bg
+    } else if pushed {
+        p.panel_alt
+    } else {
+        p.input_bg
+    };
+    let box_border = if !enabled {
+        p.btn_disabled_border
+    } else if focused {
+        p.btn_focus
+    } else {
+        p.input_border
+    };
+    let check_col = if !enabled {
+        p.input_disabled_text
+    } else {
+        p.group_title
+    };
+    let text_col = if !enabled {
+        p.input_disabled_text
+    } else {
+        p.text
+    };
+
+    fill_solid(hdc, &box_rc, box_bg);
+    let br = OwnedBrush(CreateSolidBrush(box_border));
+    let _ = FrameRect(hdc, &box_rc, br.0);
+
+    if checked {
+        let stroke = scale(2, theme.dpi).clamp(1, 3);
+        let pen = OwnedPen(CreatePen(PS_SOLID, stroke, check_col));
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0 .0));
+        let x0 = box_rc.left + (box_sz * 22) / 100;
+        let y0 = box_rc.top + (box_sz * 52) / 100;
+        let x1 = box_rc.left + (box_sz * 44) / 100;
+        let y1 = box_rc.top + (box_sz * 74) / 100;
+        let x2 = box_rc.left + (box_sz * 79) / 100;
+        let y2 = box_rc.top + (box_sz * 27) / 100;
+        let _ = MoveToEx(hdc, x0, y0, None);
+        let _ = LineTo(hdc, x1, y1);
+        let _ = LineTo(hdc, x2, y2);
+        SelectObject(hdc, old_pen);
+    }
+
+    let text = get_window_text(hwnd);
+    if !text.is_empty() {
+        let font_raw =
+            SendMessageW(hwnd, WM_GETFONT, Some(WPARAM(0)), Some(LPARAM(0))).0 as *mut std::ffi::c_void;
+        let font = if font_raw.is_null() {
+            HGDIOBJ(theme.font_normal.0 .0)
+        } else {
+            HGDIOBJ(font_raw)
+        };
+        let text_left = box_rc.right + scale(6, theme.dpi);
+        let text_rc = RECT {
+            left: text_left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        draw_text_line(
+            hdc,
+            &text,
+            &text_rc,
+            text_col,
+            font,
+            DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0,
+        );
+
+        if focused && enabled {
+            let wide = to_wide(&text);
+            let len = wide.len().saturating_sub(1);
+            let old_font = SelectObject(hdc, font);
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(hdc, &wide[..len], &mut sz);
+            SelectObject(hdc, old_font);
+            let mut focus_rc = RECT {
+                left: (text_left - 2).max(box_rc.right + 1),
+                top: (box_y - 1).max(rc.top),
+                right: (text_left + sz.cx + 2).min(rc.right),
+                bottom: (box_y + box_sz + 1).min(rc.bottom),
+            };
+            if focus_rc.right > focus_rc.left && focus_rc.bottom > focus_rc.top {
+                let _ = DrawFocusRect(hdc, &mut focus_rc);
+            }
+        }
     }
 }

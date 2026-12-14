@@ -60,6 +60,28 @@ pub struct JsonServerConfig {
     pub _comment: Option<String>,
     #[serde(default = "default_bind")]
     pub bind: String,
+    /// Enable QUIC (UDP + TLS 1.3 + built-in BBR) listener alongside TCP.
+    #[serde(default)]
+    pub quic_enabled: bool,
+    /// Optional UDP bind address for QUIC; defaults to `bind` (same host:port as TCP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_bind: Option<String>,
+    /// Optional PEM TLS certificate file path for QUIC (auto-generated if absent when both cert & key are set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    /// Optional PEM TLS private key file path for QUIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    /// Optional local Unix domain socket path for read-only `lanfs -status` queries
+    /// (e.g. `"/run/lanfs/admin.sock"`; empty string `""` explicitly disables it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_socket: Option<String>,
+    /// Optional octal file mode for `admin_socket` (default `"0660"`, no execute bits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_socket_mode: Option<String>,
+    /// Optional Unix group name or numeric GID applied to `admin_socket` (e.g. `"adm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_socket_group: Option<String>,
     #[serde(default)]
     pub token: Option<String>,
     /// Must be explicitly set to `true` to allow non-loopback binds with an empty `token`.
@@ -198,6 +220,15 @@ impl JsonServerConfig {
                 ));
             }
         }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tls_cert and tls_key must both be specified together",
+            ));
+        }
+        // Note (A20): admin_socket_mode and admin_socket_group are validated in
+        // `LanFsServer::start` only when `admin_socket` remains enabled after CLI overrides
+        // (e.g. `--no-admin-socket`, `--admin-socket-mode`, `--admin-socket-group`).
         Ok(())
     }
 

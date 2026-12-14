@@ -26,6 +26,122 @@ pub mod error;
 pub mod frame;
 pub mod types;
 
+/// ALPN protocol identifier used by LanFS QUIC (TLS 1.3) transport.
+pub const LANFS_QUIC_ALPN: &[u8] = b"lanfs/1";
+
+/// Parses a SHA-256 certificate fingerprint string (64 hex chars, optional `sha256:` prefix and
+/// optional `:`, `-`, or ASCII whitespace separators) into its 32-byte digest.
+pub fn parse_sha256_fingerprint(raw: &str) -> Result<[u8; 32], &'static str> {
+    let trimmed = raw.trim();
+    let body = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .or_else(|| trimmed.strip_prefix("sha-256:"))
+        .or_else(|| trimmed.strip_prefix("SHA-256:"))
+        .unwrap_or(trimmed);
+
+    let mut hex_digits = [0u8; 64];
+    let mut n = 0usize;
+    for b in body.bytes() {
+        if matches!(b, b':' | b'-') || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return Err("证书指纹包含非十六进制字符"),
+        };
+        if n >= 64 {
+            return Err("证书指纹长度超过 64 位十六进制 (SHA-256)");
+        }
+        hex_digits[n] = val;
+        n += 1;
+    }
+    if n != 64 {
+        return Err("证书指纹必须为完整的 64 位十六进制 SHA-256 摘要");
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (hex_digits[i * 2] << 4) | hex_digits[i * 2 + 1];
+    }
+    Ok(out)
+}
+
+/// Formats a 32-byte SHA-256 digest as standard uppercase colon-separated hex (`AA:BB:...`).
+pub fn format_sha256_fingerprint(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(32 * 3 - 1);
+    for (i, &b) in digest.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Checks a single 128-byte sample window for ASCII text, zero-runs, adjacent repeats, or
+/// 4-byte structured binary repeats. False positive rate on uniform random data is `< 1e-4`.
+#[inline]
+fn window_looks_compressible(sample: &[u8]) -> bool {
+    debug_assert!(sample.len() >= 128);
+    let win = &sample[..128];
+    let mut ascii = 0u32;
+    let mut zeros = 0u32;
+    let mut adj_eq = 0u32;
+    let mut stride4_eq = 0u32;
+    let mut prev = win[0];
+    for (i, &b) in win.iter().enumerate() {
+        if b < 128 {
+            ascii += 1;
+        }
+        if b == 0 {
+            zeros += 1;
+        }
+        if i > 0 && b == prev {
+            adj_eq += 1;
+        }
+        if i >= 4 && b == win[i - 4] {
+            stride4_eq += 1;
+        }
+        prev = b;
+    }
+    ascii >= 100 || zeros >= 16 || adj_eq >= 6 || stride4_eq >= 6
+}
+
+/// Multi-window compressibility sniff (up to 4 spaced 128-byte windows across any payload size)
+/// so incompressible random/encrypted/media payloads skip LZ4 scan & temp allocation.
+#[inline]
+pub fn looks_compressible_any_len(data: &[u8]) -> bool {
+    let len = data.len();
+    if len < 128 {
+        return false;
+    }
+    if len < 256 {
+        return window_looks_compressible(&data[..128]);
+    }
+    if len < 512 {
+        return window_looks_compressible(&data[..128])
+            || window_looks_compressible(&data[len - 128..]);
+    }
+    let span = len - 128;
+    let offsets = [0, span / 3, (span * 2) / 3, span];
+    for off in offsets {
+        if window_looks_compressible(&data[off..off + 128]) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `data` is at least 256 bytes and appears compressible by LZ4.
+#[inline]
+pub fn looks_compressible_slice(data: &[u8]) -> bool {
+    data.len() >= 256 && looks_compressible_any_len(data)
+}
+
 pub use codec::{
     validate_entry_name, validate_target_name, BufReader, BufWriter, MAX_NAME_LEN,
     MAX_TARGET_NAME_LEN,
@@ -1104,5 +1220,48 @@ mod tests {
                 ..
             } if e.code == LanError::StaleFid
         ));
+    }
+
+    #[test]
+    fn sha256_fingerprint_parse_format_and_compressibility() {
+        let raw: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(1));
+        let formatted = format_sha256_fingerprint(&raw);
+        assert_eq!(formatted.len(), 32 * 2 + 31);
+        assert_eq!(parse_sha256_fingerprint(&formatted).unwrap(), raw);
+
+        // Accepts lowercase, sha256: prefix, spaces, hyphens, CR/LF/tab whitespace, and bare 64-hex
+        let lower_prefixed = format!("sha256:{}", formatted.to_ascii_lowercase().replace(':', "-"));
+        assert_eq!(parse_sha256_fingerprint(&lower_prefixed).unwrap(), raw);
+        let with_crlf_tab = format!(
+            "SHA-256:\t{}\r\n{}\n",
+            &formatted[..47],
+            &formatted[47..]
+        );
+        assert_eq!(parse_sha256_fingerprint(&with_crlf_tab).unwrap(), raw);
+        let bare = formatted.replace(':', "");
+        assert_eq!(parse_sha256_fingerprint(&bare).unwrap(), raw);
+
+        // Rejects wrong length or invalid hex
+        assert!(parse_sha256_fingerprint("").is_err());
+        assert!(parse_sha256_fingerprint("AA:BB:CC").is_err());
+        let mut bad_hex = bare.clone();
+        bad_hex.replace_range(0..2, "ZZ");
+        assert!(parse_sha256_fingerprint(&bad_hex).is_err());
+
+        // Compressibility probe distinguishes text from pseudorandom noise
+        let text = b"LanFS WAN adaptive compression test payload\n".repeat(256);
+        assert!(looks_compressible_slice(&text));
+        assert!(looks_compressible_any_len(&text[..256]));
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = vec![0u8; 8192];
+        for b in &mut rnd {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = (rng & 0xFF) as u8;
+        }
+        assert!(!looks_compressible_slice(&rnd));
+        assert!(!looks_compressible_any_len(&rnd));
     }
 }

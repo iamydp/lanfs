@@ -957,16 +957,32 @@ fn handle_pwrite_with_cached(
     }
 
     if let Some(ep) = write_err {
-        // If any bytes were written before failure, still advance & publish change_seq!
+        // If any bytes were written before failure, still advance & publish change_seq
+        // AND notify other connected sessions so caches cannot remain stale!
         if written > 0 {
             if let Ok(st) = fstat_fd(cached.file.as_raw_fd()) {
-                let _ = state
+                let entry_res = state
                     .registry
                     .update_stat_for_fid(req.fid, &st, true, &state.clock, &state.fd_cache);
                 cached.record_stat(st.size, st.mtime_ns, st.ctime_ns);
+                drop(writer_guard);
+                if let Ok(entry) = entry_res {
+                    if state.sessions.has_other_sessions(session_id) {
+                        let inline_data = read_inline_if_small(&cached.file, entry.size);
+                        state.sessions.broadcast(
+                            ServerEvent::Upsert(EvtUpsert {
+                                event_seq: entry.change_seq,
+                                entry,
+                                inline_data,
+                            }),
+                            Some(session_id),
+                        );
+                    }
+                }
             } else {
                 let bumped = state.clock.next();
                 cached.change_seq.fetch_max(bumped, Ordering::AcqRel);
+                drop(writer_guard);
             }
         }
         return Err(ep);
@@ -982,15 +998,15 @@ fn handle_pwrite_with_cached(
     // during disk sync while the page-cache write + change_seq are already published.
     drop(writer_guard);
 
-    if pwrite_requires_sync(state, req.flags) {
-        cached
-            .sync_coord
-            .sync_data(&cached.file)
-            .map_err(|e| io_err(&e))?;
-    }
+    let sync_res = if pwrite_requires_sync(state, req.flags) {
+        cached.sync_coord.sync_data(&cached.file)
+    } else {
+        Ok(())
+    };
 
-    // Notify other connected sessions (if any) without echoing to the writer session
-    if state.sessions.active_count() > 1 {
+    // Notify other connected sessions (if any, excluding ONLY the originating session)
+    // even if fdatasync failed, because the bytes were already written to the file/page cache.
+    if state.sessions.has_other_sessions(session_id) {
         let inline_data = read_inline_if_small(&cached.file, entry.size);
         state.sessions.broadcast(
             ServerEvent::Upsert(EvtUpsert {
@@ -1001,6 +1017,8 @@ fn handle_pwrite_with_cached(
             Some(session_id),
         );
     }
+
+    sync_res.map_err(|e| io_err(&e))?;
 
     Ok(PWriteResp {
         written: written as u32,
@@ -1096,7 +1114,7 @@ fn handle_create(state: &ServerState, session_id: u64, req: CreateReq) -> RpcRes
         }
         state.notify_inotify_new_dir(child_rel);
 
-        if state.sessions.active_count() > 1 {
+        if state.sessions.has_other_sessions(session_id) {
             state.sessions.broadcast(
                 ServerEvent::Upsert(EvtUpsert {
                     event_seq: entry.change_seq,
@@ -1256,7 +1274,7 @@ fn handle_create(state: &ServerState, session_id: u64, req: CreateReq) -> RpcRes
         state.drop_cached_fds(dropped);
     }
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         let inline_data = if entry.size == 0 {
             Some(Vec::new())
         } else {
@@ -1294,7 +1312,7 @@ fn handle_set_size(state: &ServerState, session_id: u64, req: SetSizeReq) -> Rpc
     cached.record_stat(st.size, st.mtime_ns, st.ctime_ns);
     drop(_writer_guard);
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         let inline_data = read_inline_if_small(&cached.file, entry.size);
         state.sessions.broadcast(
             ServerEvent::Upsert(EvtUpsert {
@@ -1346,7 +1364,7 @@ fn handle_set_times(
         .update_stat_for_fid(req.fid, &st, true, &state.clock, &state.fd_cache)
         .map_err(|code| err(code, "fid stale after set_times"))?;
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         state.sessions.broadcast(
             ServerEvent::Upsert(EvtUpsert {
                 event_seq: entry.change_seq,
@@ -1446,7 +1464,7 @@ fn handle_unlink(state: &ServerState, session_id: u64, req: UnlinkReq) -> RpcRes
     );
     let change_seq = state.clock.next();
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         state.sessions.broadcast(
             ServerEvent::Delete(EvtDelete {
                 event_seq: change_seq,
@@ -1500,7 +1518,7 @@ fn handle_rmdir(state: &ServerState, session_id: u64, req: RmdirReq) -> RpcResul
     );
     let change_seq = state.clock.next();
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         state.sessions.broadcast(
             ServerEvent::Delete(EvtDelete {
                 event_seq: change_seq,
@@ -1635,7 +1653,7 @@ fn handle_rename(state: &ServerState, session_id: u64, req: RenameReq) -> RpcRes
         state.notify_inotify_new_dir(new_rel);
     }
 
-    if state.sessions.active_count() > 1 {
+    if state.sessions.has_other_sessions(session_id) {
         state.sessions.broadcast(
             ServerEvent::Rename(EvtRename {
                 event_seq: entry.change_seq,

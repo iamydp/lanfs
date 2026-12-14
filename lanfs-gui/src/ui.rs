@@ -3,18 +3,20 @@
 use crate::autostart;
 use crate::chart::{paint_oscilloscope, ChartMode};
 use crate::config::{
-    CacheMode, ClientConfig, ConfigLoadStatus, MountDefaults, MountProfile, ThemeMode, WriteMode,
+    CacheMode, ClientConfig, ConfigLoadStatus, MountDefaults, MountProfile, NetworkProfile,
+    ThemeMode, TransportMode, WriteMode,
 };
 use crate::dialog::show_mount_dialog;
 use crate::icons::IconBadge;
 use crate::stats::{
-    format_bytes, format_mbps_compact, format_uptime, AggregateSnapshot, HistorySample,
-    LanfsStatsLine, MountState, RuntimeStore,
+    format_bytes, format_mbps_compact, format_server_with_transport, format_transport_badge,
+    format_uptime, AggregateSnapshot, HistorySample, LanfsStatsLine, MountState, RuntimeStore,
 };
 use crate::supervisor::{Supervisor, WM_APP_STATE_DIRTY};
 use crate::theme::{
     draw_line, draw_text_line, draw_xp_button, draw_xp_groupbox, draw_xp_header_banner,
-    draw_xp_status_bar, draw_xp_tab_strip, fill_gradient_v, fill_solid, rgb, ThemeResources,
+    draw_xp_status_bar, draw_xp_tab_strip, fill_gradient_v, fill_solid, rgb,
+    subclass_themed_checkbox, subclass_themed_edit, ThemeResources,
 };
 use crate::tray::{
     show_context_menu, TrayController, IDM_TRAY_AUTOSTART, IDM_TRAY_EXIT, IDM_TRAY_MOUNT_ALL,
@@ -50,13 +52,13 @@ use windows::Win32::UI::Controls::{
     LVCFMT_CENTER, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
     LVIF_STATE, LVIF_TEXT, LVITEMW, LVNI_SELECTED, LVM_DELETEITEM, LVM_GETHEADER,
     LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW, NM_CUSTOMDRAW, NM_DBLCLK,
-    WC_LISTVIEWW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMCUSTOMDRAW, NMHDR, NMLISTVIEW, NMLVCUSTOMDRAW,
+    NM_CUSTOMDRAW, NM_DBLCLK, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -116,6 +118,8 @@ const IDC_SET_OPEN_CFG: i32 = 1214;
 const IDC_SET_SAVE: i32 = 1215;
 const IDC_SET_THEME_MODE: i32 = 1216;
 const IDC_SET_THEME_HINT: i32 = 1217;
+const IDC_SET_NET_PROFILE: i32 = 1218;
+const IDC_SET_TRANSPORT: i32 = 1219;
 const LV_SUBCLASS_ID: usize = 7001;
 
 const LV_COL_TITLES: [&str; 8] = [
@@ -166,6 +170,8 @@ struct UiControls {
     lbl_set_target: HWND,
     cb_set_target: HWND,
     set_static_labels: Vec<HWND>,
+    cb_set_net_profile: HWND,
+    cb_set_transport: HWND,
     ed_set_timeout: HWND,
     ed_set_conns: HWND,
     cb_set_cache_mode: HWND,
@@ -215,6 +221,8 @@ impl UiControls {
                 let mut v = vec![
                     self.lbl_set_target,
                     self.cb_set_target,
+                    self.cb_set_net_profile,
+                    self.cb_set_transport,
                     self.ed_set_timeout,
                     self.ed_set_conns,
                     self.cb_set_cache_mode,
@@ -284,7 +292,7 @@ impl Drop for ModalGuard<'_> {
 }
 
 struct AppState {
-    theme: ThemeResources,
+    theme: Rc<ThemeResources>,
     config_path: PathBuf,
     config: RefCell<ClientConfig>,
     supervisor: Supervisor,
@@ -346,7 +354,7 @@ pub fn run_gui(start_minimized_arg: bool) -> i32 {
 
     let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
     let initial_dark = cfg.theme_mode.resolve_is_dark(is_windows_system_dark());
-    let theme = ThemeResources::new(sys_dpi, initial_dark);
+    let theme = Rc::new(ThemeResources::new(sys_dpi, initial_dark));
     let msg_taskbar_created = unsafe { RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr())) };
     let msg_show_main = unsafe { RegisterWindowMessageW(PCWSTR(to_wide(SHOW_MAIN_MSG_NAME).as_ptr())) };
 
@@ -374,8 +382,8 @@ pub fn run_gui(start_minimized_arg: bool) -> i32 {
         app: Rc::clone(&state),
     };
 
-    let win_w = scale(940, sys_dpi);
-    let win_h = scale(700, sys_dpi);
+    let win_w = scale(980, sys_dpi);
+    let win_h = scale(740, sys_dpi);
     let cls_w = to_wide(MAIN_WINDOW_CLASS);
     let title_w = to_wide("LanFS 网络文件系统管理器");
 
@@ -562,8 +570,8 @@ unsafe fn main_wnd_proc_inner(
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
             let dpi = GetDpiForWindow(hwnd).max(96);
-            mmi.ptMinTrackSize.x = scale(820, dpi);
-            mmi.ptMinTrackSize.y = scale(620, dpi);
+            mmi.ptMinTrackSize.x = scale(920, dpi);
+            mmi.ptMinTrackSize.y = scale(680, dpi);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -589,17 +597,34 @@ unsafe fn main_wnd_proc_inner(
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
             let ctl = HWND(lparam.0 as *mut std::ffi::c_void);
-            let ed_log = state.controls.borrow().ed_log;
+            let c = state.controls.borrow();
             let p = state.theme.palette();
-            if ctl == ed_log {
+            if ctl == c.ed_log {
                 SetTextColor(hdc, p.log_text);
                 SetBkColor(hdc, p.log_bg);
                 LRESULT(state.theme.brush_log_handle().0 as isize)
             } else {
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, p.text);
-                SetBkColor(hdc, p.sheet_bg);
-                LRESULT(state.theme.brush_sheet_handle().0 as isize)
+                let is_set_edit = ctl == c.ed_set_timeout
+                    || ctl == c.ed_set_conns
+                    || ctl == c.ed_set_dir_pack
+                    || ctl == c.ed_set_file_info
+                    || ctl == c.ed_set_ram_mb
+                    || ctl == c.ed_set_disk_mb
+                    || ctl == c.ed_set_cache_dir;
+                if is_set_edit && !IsWindowEnabled(ctl).as_bool() {
+                    SetTextColor(hdc, p.input_disabled_text);
+                    SetBkColor(hdc, p.input_disabled_bg);
+                    LRESULT(state.theme.brush_input_disabled_handle().0 as isize)
+                } else {
+                    SetBkMode(hdc, TRANSPARENT);
+                    if !IsWindowEnabled(ctl).as_bool() {
+                        SetTextColor(hdc, p.input_disabled_text);
+                    } else {
+                        SetTextColor(hdc, p.text);
+                    }
+                    SetBkColor(hdc, p.sheet_bg);
+                    LRESULT(state.theme.brush_sheet_handle().0 as isize)
+                }
             }
         }
         WM_LBUTTONDOWN => {
@@ -912,37 +937,79 @@ unsafe fn paint_main_window(hwnd: HWND, paint_dc: HDC, state: &AppState) {
     SelectObject(mem_dc.0, old_bmp);
 }
 
+struct Tab3Layout {
+    g1: RECT,
+    g2: RECT,
+    g3: RECT,
+    g1_y0: i32,
+    g2_y0: i32,
+    g3_y0: i32,
+    step: i32,
+    row_h: i32,
+}
+
+impl Tab3Layout {
+    fn compute(sheet: &RECT, dpi: u32) -> Self {
+        let s = |v: i32| scale(v, dpi);
+        let left = sheet.left + s(14);
+        let right = sheet.right - s(14);
+        let btn_area_top = sheet.bottom - s(50);
+
+        let g1_top = sheet.top + s(44);
+        let avail = (btn_area_top - g1_top).max(s(340));
+        // Compact gracefully if window is shrunk near minimum track size while keeping zero overlap (G8).
+        let row_h = s(23);
+        let step = ((avail - s(160)) / 9).clamp(s(26), s(29));
+        let top_pad = s(21);
+        let bot_pad = s(12);
+        let g_gap = s(8);
+
+        let g1_y0 = g1_top + top_pad;
+        let g1 = RECT {
+            left,
+            top: g1_top,
+            right,
+            bottom: g1_y0 + 3 * step + row_h + bot_pad,
+        };
+
+        let g2_top = g1.bottom + g_gap;
+        let g2_y0 = g2_top + top_pad;
+        let g2 = RECT {
+            left,
+            top: g2_top,
+            right,
+            bottom: g2_y0 + 2 * step + row_h + bot_pad,
+        };
+
+        let g3_top = g2.bottom + g_gap;
+        let g3_y0 = g3_top + top_pad;
+        let g3_min_bot = g3_y0 + s(30) + s(26) + s(22) + s(10);
+        let g3 = RECT {
+            left,
+            top: g3_top,
+            right,
+            bottom: btn_area_top.max(g3_min_bot),
+        };
+
+        Self {
+            g1,
+            g2,
+            g3,
+            g1_y0,
+            g2_y0,
+            g3_y0,
+            step,
+            row_h,
+        }
+    }
+}
+
 unsafe fn paint_tab3_groupboxes(hdc: HDC, sheet: &RECT, theme: &ThemeResources) {
-    let dpi = theme.dpi;
-    let s = |v: i32| scale(v, dpi);
     let bg = theme.palette().sheet_bg;
-    let left = sheet.left + s(14);
-    let right = sheet.right - s(14);
-    let top_y = sheet.top + s(46);
-
-    let g1 = RECT {
-        left,
-        top: top_y,
-        right,
-        bottom: top_y + s(122),
-    };
-    draw_xp_groupbox(hdc, &g1, theme, "连接与传输", bg);
-
-    let g2 = RECT {
-        left,
-        top: g1.bottom + s(8),
-        right,
-        bottom: g1.bottom + s(8) + s(122),
-    };
-    draw_xp_groupbox(hdc, &g2, theme, "本地缓存", bg);
-
-    let g3 = RECT {
-        left,
-        top: g2.bottom + s(8),
-        right,
-        bottom: (sheet.bottom - s(48)).max(g2.bottom + s(132)),
-    };
-    draw_xp_groupbox(hdc, &g3, theme, "外观与系统", bg);
+    let lay = Tab3Layout::compute(sheet, theme.dpi);
+    draw_xp_groupbox(hdc, &lay.g1, theme, "连接与传输", bg);
+    draw_xp_groupbox(hdc, &lay.g2, theme, "本地缓存", bg);
+    draw_xp_groupbox(hdc, &lay.g3, theme, "外观与系统", bg);
 }
 
 // ============================================================================
@@ -1016,14 +1083,14 @@ unsafe fn build_main_controls(hwnd: HWND, state_rc: &Rc<AppState>) {
     );
 
     let cols: [(&str, i32, i32); 8] = [
-        ("名称", s(195), LVCFMT_LEFT.0),
-        ("状态", s(76), LVCFMT_CENTER.0),
-        ("服务端", s(138), LVCFMT_LEFT.0),
-        ("目标", s(96), LVCFMT_LEFT.0),
-        ("盘符", s(52), LVCFMT_CENTER.0),
-        ("速率 (↓/↑)", s(148), LVCFMT_RIGHT.0),
-        ("延迟", s(72), LVCFMT_RIGHT.0),
-        ("自启", s(48), LVCFMT_CENTER.0),
+        ("名称", s(184), LVCFMT_LEFT.0),
+        ("状态", s(72), LVCFMT_CENTER.0),
+        ("服务端", s(240), LVCFMT_LEFT.0),
+        ("目标", s(102), LVCFMT_LEFT.0),
+        ("盘符", s(48), LVCFMT_CENTER.0),
+        ("速率 (↓/↑)", s(146), LVCFMT_RIGHT.0),
+        ("延迟", s(68), LVCFMT_RIGHT.0),
+        ("自启", s(44), LVCFMT_CENTER.0),
     ];
     for (i, (title, width, fmt)) in cols.iter().enumerate() {
         let mut tw = to_wide(title);
@@ -1181,6 +1248,8 @@ unsafe fn build_main_controls(hwnd: HWND, state_rc: &Rc<AppState>) {
         "磁盘上限 (MB):",
         "缓存目录:",
         "外观主题:",
+        "网络环境:",
+        "传输协议:",
     ];
     let mut set_static_labels = Vec::with_capacity(set_label_texts.len());
     for txt in set_label_texts {
@@ -1193,6 +1262,17 @@ unsafe fn build_main_controls(hwnd: HWND, state_rc: &Rc<AppState>) {
             0,
             font,
         ));
+    }
+
+    let cb_set_net_profile = mk_child(hwnd, "COMBOBOX", "", WINDOW_EX_STYLE(0), WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP, IDC_SET_NET_PROFILE, font);
+    for np in NetworkProfile::ALL {
+        let lw = to_wide(np.label_zh());
+        let _ = SendMessageW(cb_set_net_profile, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(lw.as_ptr() as isize)));
+    }
+    let cb_set_transport = mk_child(hwnd, "COMBOBOX", "", WINDOW_EX_STYLE(0), WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP, IDC_SET_TRANSPORT, font);
+    for tr in TransportMode::ALL {
+        let lw = to_wide(tr.label_zh());
+        let _ = SendMessageW(cb_set_transport, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(lw.as_ptr() as isize)));
     }
 
     let ed_set_timeout = mk_child(hwnd, "EDIT", "", WS_EX_CLIENTEDGE, WINDOW_STYLE(ES_NUMBER as u32) | WS_TABSTOP, IDC_SET_TIMEOUT, font);
@@ -1280,6 +1360,21 @@ unsafe fn build_main_controls(hwnd: HWND, state_rc: &Rc<AppState>) {
     let btn_log_clear = mk_btn("清空日志", IDC_LOG_CLEAR);
     let btn_log_copy = mk_btn("复制全部", IDC_LOG_COPY);
 
+    for ed in [
+        ed_set_timeout,
+        ed_set_conns,
+        ed_set_dir_pack,
+        ed_set_file_info,
+        ed_set_ram_mb,
+        ed_set_disk_mb,
+        ed_set_cache_dir,
+    ] {
+        subclass_themed_edit(ed, Rc::clone(&state.theme));
+    }
+    for chk in [chk_set_autostart, chk_set_min_tray] {
+        subclass_themed_checkbox(chk, Rc::clone(&state.theme));
+    }
+
     *state.controls.borrow_mut() = UiControls {
         listview,
         lv_header,
@@ -1299,6 +1394,8 @@ unsafe fn build_main_controls(hwnd: HWND, state_rc: &Rc<AppState>) {
         lbl_set_target,
         cb_set_target,
         set_static_labels,
+        cb_set_net_profile,
+        cb_set_transport,
         ed_set_timeout,
         ed_set_conns,
         cb_set_cache_mode,
@@ -1346,6 +1443,23 @@ unsafe fn layout_main_controls(hwnd: HWND, state: &AppState) {
     let btn_h = s(28);
     let lv_h = (in_h - btn_h - s(12)).max(120);
     let _ = MoveWindow(c.listview, in_l, in_t, in_w, lv_h, true);
+    // Keep Name & Server columns wide enough so `[QUIC·弱网·待生效]` is never clipped (G12).
+    let base_sum = s(904);
+    let extra = (in_w - base_sum - s(6)).max(0);
+    let col_name_w = s(184) + (extra * 55) / 100;
+    let col_srv_w = s(240) + (extra - (extra * 55) / 100);
+    let _ = SendMessageW(
+        c.listview,
+        LVM_SETCOLUMNWIDTH,
+        Some(WPARAM(0)),
+        Some(LPARAM(col_name_w as isize)),
+    );
+    let _ = SendMessageW(
+        c.listview,
+        LVM_SETCOLUMNWIDTH,
+        Some(WPARAM(2)),
+        Some(LPARAM(col_srv_w as isize)),
+    );
     let by = in_t + lv_h + s(10);
     let gap = s(8);
     let mut bx = in_l;
@@ -1411,9 +1525,10 @@ unsafe fn layout_main_controls(hwnd: HWND, state: &AppState) {
     );
 
     // ---- Tab 3 Layout ----
-    let _ = MoveWindow(c.lbl_set_target, in_l, in_t + s(4), s(76), s(20), true);
-    let _ = MoveWindow(c.cb_set_target, in_l + s(78), in_t, s(320), s(220), true);
+    let _ = MoveWindow(c.lbl_set_target, in_l, sh.top + s(15), s(76), s(20), true);
+    let _ = MoveWindow(c.cb_set_target, in_l + s(78), sh.top + s(12), s(320), s(220), true);
 
+    let tab3 = Tab3Layout::compute(&sh, dpi);
     let col_gap = s(28);
     let g_in_l = in_l + s(18);
     let g_in_r = in_r - s(18);
@@ -1421,39 +1536,47 @@ unsafe fn layout_main_controls(hwnd: HWND, state: &AppState) {
     let lbl_w = s(124);
     let ed_w = (half_w - lbl_w - s(6)).max(80);
     let c2_x = g_in_l + half_w + col_gap;
-    let row_h = s(24);
+    let row_h = tab3.row_h;
+    let step = tab3.step;
+    let lbl_off = ((row_h - s(16)) / 2).max(1);
 
-    // Group 1 (starts at sh.top + s(46), height 122)
-    let g1_y = sh.top + s(46) + s(22);
-    let _ = MoveWindow(c.set_static_labels[0], g_in_l, g1_y + s(3), lbl_w, s(20), true);
+    // Group 1 (连接与传输)
+    let g1_y0 = tab3.g1_y0;
+    let _ = MoveWindow(c.set_static_labels[10], g_in_l, g1_y0 + lbl_off, lbl_w, s(18), true);
+    let _ = MoveWindow(c.cb_set_net_profile, g_in_l + lbl_w, g1_y0, ed_w, s(120), true);
+    let _ = MoveWindow(c.set_static_labels[11], c2_x, g1_y0 + lbl_off, lbl_w, s(18), true);
+    let _ = MoveWindow(c.cb_set_transport, c2_x + lbl_w, g1_y0, ed_w, s(120), true);
+
+    let g1_y = g1_y0 + step;
+    let _ = MoveWindow(c.set_static_labels[0], g_in_l, g1_y + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_timeout, g_in_l + lbl_w, g1_y, ed_w, row_h, true);
-    let _ = MoveWindow(c.set_static_labels[1], c2_x, g1_y + s(3), lbl_w, s(20), true);
+    let _ = MoveWindow(c.set_static_labels[1], c2_x, g1_y + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_conns, c2_x + lbl_w, g1_y, ed_w, row_h, true);
 
-    let g1_y2 = g1_y + s(30);
-    let _ = MoveWindow(c.set_static_labels[2], g_in_l, g1_y2 + s(3), lbl_w, s(20), true);
+    let g1_y2 = g1_y + step;
+    let _ = MoveWindow(c.set_static_labels[2], g_in_l, g1_y2 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_dir_pack, g_in_l + lbl_w, g1_y2, ed_w, row_h, true);
-    let _ = MoveWindow(c.set_static_labels[3], c2_x, g1_y2 + s(3), lbl_w, s(20), true);
+    let _ = MoveWindow(c.set_static_labels[3], c2_x, g1_y2 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_file_info, c2_x + lbl_w, g1_y2, ed_w, row_h, true);
 
-    let g1_y3 = g1_y2 + s(30);
-    let _ = MoveWindow(c.set_static_labels[4], g_in_l, g1_y3 + s(3), lbl_w, s(20), true);
+    let g1_y3 = g1_y2 + step;
+    let _ = MoveWindow(c.set_static_labels[4], g_in_l, g1_y3 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.cb_set_write_mode, g_in_l + lbl_w, g1_y3, s(280).min(g_in_r - (g_in_l + lbl_w)), s(120), true);
 
-    // Group 2 (starts at sh.top + s(46) + s(130), height 122)
-    let g2_y = sh.top + s(46) + s(130) + s(22);
-    let _ = MoveWindow(c.set_static_labels[5], g_in_l, g2_y + s(3), lbl_w, s(20), true);
+    // Group 2 (本地缓存)
+    let g2_y = tab3.g2_y0;
+    let _ = MoveWindow(c.set_static_labels[5], g_in_l, g2_y + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.cb_set_cache_mode, g_in_l + lbl_w, g2_y, s(320).min(g_in_r - (g_in_l + lbl_w)), s(120), true);
 
-    let g2_y2 = g2_y + s(30);
-    let _ = MoveWindow(c.set_static_labels[6], g_in_l, g2_y2 + s(3), lbl_w, s(20), true);
+    let g2_y2 = g2_y + step;
+    let _ = MoveWindow(c.set_static_labels[6], g_in_l, g2_y2 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_ram_mb, g_in_l + lbl_w, g2_y2, ed_w, row_h, true);
-    let _ = MoveWindow(c.set_static_labels[7], c2_x, g2_y2 + s(3), lbl_w, s(20), true);
+    let _ = MoveWindow(c.set_static_labels[7], c2_x, g2_y2 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(c.ed_set_disk_mb, c2_x + lbl_w, g2_y2, ed_w, row_h, true);
 
-    let g2_y3 = g2_y2 + s(30);
+    let g2_y3 = g2_y2 + step;
     let browse_w = s(84);
-    let _ = MoveWindow(c.set_static_labels[8], g_in_l, g2_y3 + s(3), lbl_w, s(20), true);
+    let _ = MoveWindow(c.set_static_labels[8], g_in_l, g2_y3 + lbl_off, lbl_w, s(18), true);
     let _ = MoveWindow(
         c.ed_set_cache_dir,
         g_in_l + lbl_w,
@@ -1464,26 +1587,26 @@ unsafe fn layout_main_controls(hwnd: HWND, state: &AppState) {
     );
     let _ = MoveWindow(c.btn_set_browse, g_in_r - browse_w, g2_y3, browse_w, row_h, true);
 
-    // Group 3 (Theme + Global Windows Integration, starts at sh.top + s(46) + s(260))
-    let g3_y = sh.top + s(46) + s(260) + s(22);
-    let _ = MoveWindow(c.set_static_labels[9], g_in_l, g3_y + s(3), lbl_w, s(20), true);
+    // Group 3 (外观与系统)
+    let g3_y = tab3.g3_y0;
+    let _ = MoveWindow(c.set_static_labels[9], g_in_l, g3_y + lbl_off, lbl_w, s(18), true);
     let theme_cb_w = s(220).min(half_w - lbl_w);
     let _ = MoveWindow(c.cb_set_theme_mode, g_in_l + lbl_w, g3_y, theme_cb_w, s(120), true);
     let _ = MoveWindow(
         c.lbl_set_theme_hint,
         c2_x,
-        g3_y + s(3),
+        g3_y + lbl_off,
         (g_in_r - c2_x).max(120),
-        s(20),
+        s(18),
         true,
     );
 
     let chk_w = (g_in_r - g_in_l).max(200);
-    let _ = MoveWindow(c.chk_set_autostart, g_in_l, g3_y + s(32), chk_w, s(22), true);
-    let _ = MoveWindow(c.chk_set_min_tray, g_in_l, g3_y + s(58), chk_w, s(22), true);
+    let _ = MoveWindow(c.chk_set_autostart, g_in_l, g3_y + s(30), chk_w, s(21), true);
+    let _ = MoveWindow(c.chk_set_min_tray, g_in_l, g3_y + s(56), chk_w, s(21), true);
 
-    // Tab 3 bottom action buttons
-    let set_by = in_b - btn_h;
+    // Tab 3 bottom action buttons (safely below Group 3 with >=10px margin)
+    let set_by = (sh.bottom - s(12) - btn_h).max(tab3.g3.bottom + s(8));
     let save_w = s(118);
     let open_w = s(134);
     let _ = MoveWindow(c.btn_set_save, in_r - save_w, set_by, save_w, btn_h, true);
@@ -1925,27 +2048,29 @@ unsafe fn toggle_mount_profile(hwnd: HWND, state: &AppState, p: &MountProfile) {
 }
 
 unsafe fn action_add_mount(hwnd: HWND, state: &AppState) {
-    let defaults = state.config.borrow().defaults.clone();
+    let (defaults, lanfs_win_exe) = {
+        let cfg = state.config.borrow();
+        (cfg.defaults.clone(), cfg.find_lanfs_win_exe())
+    };
     let dpi = state.theme.dpi;
     let is_dark = state.theme.is_dark();
     let dialog_res = {
         let _g = ModalGuard::enter(&state.modal_depth);
-        show_mount_dialog(hwnd, None, &defaults, dpi, is_dark)
+        show_mount_dialog(hwnd, None, &defaults, lanfs_win_exe, dpi, is_dark)
     };
     if state.exiting.get() {
         return;
     }
     if let Some(mut new_profile) = dialog_res {
-        let save_err = {
-            let mut cfg = state.config.borrow_mut();
-            new_profile.id = cfg.ensure_unique_id(&new_profile.id);
-            cfg.mounts.push(new_profile.clone());
-            cfg.save_to_path(&state.config_path).err()
-        };
-        if let Some(e) = save_err {
+        let mut candidate = state.config.borrow().clone();
+        new_profile.id = candidate.ensure_unique_id(&new_profile.id);
+        candidate.mounts.push(new_profile.clone());
+        if let Err(e) = candidate.save_to_path(&state.config_path) {
             let _g = ModalGuard::enter(&state.modal_depth);
             msgbox_err(hwnd, "保存配置失败", &e);
+            return;
         }
+        *state.config.borrow_mut() = candidate;
         state.supervisor.log_info(&format!(
             "已新增挂载配置 [{}] -> {} ({} / {})",
             new_profile.name,
@@ -1965,19 +2090,19 @@ unsafe fn action_edit_mount(hwnd: HWND, state: &AppState) {
         msgbox_info(hwnd, "提示", "请先在列表中选择一个挂载目标");
         return;
     };
-    let (existing, defaults) = {
+    let (existing, defaults, lanfs_win_exe) = {
         let cfg = state.config.borrow();
         let Some(m) = cfg.mounts.get(idx).cloned() else {
             return;
         };
-        (m, cfg.defaults.clone())
+        (m, cfg.defaults.clone(), cfg.find_lanfs_win_exe())
     };
     let was_running = state.supervisor.is_running(&existing.id);
     let dpi = state.theme.dpi;
     let is_dark = state.theme.is_dark();
     let dialog_res = {
         let _g = ModalGuard::enter(&state.modal_depth);
-        show_mount_dialog(hwnd, Some(&existing), &defaults, dpi, is_dark)
+        show_mount_dialog(hwnd, Some(&existing), &defaults, lanfs_win_exe, dpi, is_dark)
     };
     if state.exiting.get() {
         return;
@@ -1986,17 +2111,16 @@ unsafe fn action_edit_mount(hwnd: HWND, state: &AppState) {
     if let Some(mut updated) = dialog_res {
         updated.id = existing.id.clone();
         let changed = updated != existing;
-        let save_err = {
-            let mut cfg = state.config.borrow_mut();
-            if let Some(slot) = cfg.mounts.get_mut(idx) {
-                *slot = updated.clone();
-            }
-            cfg.save_to_path(&state.config_path).err()
-        };
-        if let Some(e) = save_err {
+        let mut candidate = state.config.borrow().clone();
+        if let Some(slot) = candidate.mounts.get_mut(idx) {
+            *slot = updated.clone();
+        }
+        if let Err(e) = candidate.save_to_path(&state.config_path) {
             let _g = ModalGuard::enter(&state.modal_depth);
             msgbox_err(hwnd, "保存配置失败", &e);
+            return;
         }
+        *state.config.borrow_mut() = candidate;
         state
             .supervisor
             .log_info(&format!("已更新挂载配置 [{}]", updated.name));
@@ -2010,13 +2134,16 @@ unsafe fn action_edit_mount(hwnd: HWND, state: &AppState) {
                 msgbox_confirm(
                     hwnd,
                     "配置已更新",
-                    &format!("挂载 [{}] 当前正在运行，是否立即重启该挂载以应用新配置？", updated.name),
+                    &format!(
+                        "挂载「{}」正在运行中，新配置将在重新挂载后生效。\n\n是否立即卸载当前挂载？（卸载完成后点击「挂载」即可应用新配置）",
+                        updated.name
+                    ),
                 )
             };
             if restart {
                 state.supervisor.stop_mount_async(&updated.id, &updated.name);
                 *state.status_hint.borrow_mut() =
-                    format!("正在卸载 {}，请稍候重新点击挂载以应用新参数", updated.name);
+                    format!("正在卸载 {}，卸载完成后点击「挂载」即可应用新参数", updated.name);
             }
         }
         refresh_all_views(hwnd, state);
@@ -2077,6 +2204,8 @@ unsafe fn action_delete_mount(hwnd: HWND, state: &AppState) {
 unsafe fn action_save_settings(hwnd: HWND, state: &AppState) {
     let (
         sel_idx,
+        net_profile_sel,
+        transport_sel,
         timeout_s,
         conns_s,
         cache_sel,
@@ -2093,6 +2222,8 @@ unsafe fn action_save_settings(hwnd: HWND, state: &AppState) {
         let c = state.controls.borrow();
         (
             state.settings_selected_idx.get(),
+            SendMessageW(c.cb_set_net_profile, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
+            SendMessageW(c.cb_set_transport, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
             get_window_text(c.ed_set_timeout).trim().to_string(),
             get_window_text(c.ed_set_conns).trim().to_string(),
             SendMessageW(c.cb_set_cache_mode, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0,
@@ -2113,6 +2244,8 @@ unsafe fn action_save_settings(hwnd: HWND, state: &AppState) {
     };
 
     let theme_mode = ThemeMode::from_combo_idx(theme_sel);
+    let network_profile = NetworkProfile::from_combo_idx(net_profile_sel);
+    let transport = TransportMode::from_combo_idx(transport_sel);
 
     let cache_mode = CacheMode::from_combo_idx(cache_sel);
     let write_mode = if write_sel == 1 {
@@ -2150,44 +2283,49 @@ unsafe fn action_save_settings(hwnd: HWND, state: &AppState) {
     };
     let file_info_timeout_ms = file_info_s.parse::<u32>().unwrap_or(1000).min(60_000);
 
-    let mut target_desc = "默认参数".to_string();
-    let save_err = {
-        let mut cfg = state.config.borrow_mut();
-        cfg.minimize_to_tray = want_min_tray;
-        cfg.theme_mode = theme_mode;
-        if sel_idx == 0 {
-            cfg.defaults = MountDefaults {
-                timeout_ms,
-                data_conns,
-                cache_mode,
-                ram_cache_mb,
-                cache_dir,
-                disk_cache_mb: disk_mb,
-                dir_pack_max_kb,
-                file_info_timeout_ms,
-                write_mode,
-            };
-            cfg.defaults.sanitize();
-        } else if let Some(m) = cfg.mounts.get_mut(sel_idx - 1) {
-            m.timeout_ms = timeout_ms;
-            m.data_conns = data_conns;
-            m.cache_mode = cache_mode;
-            m.ram_cache_mb = ram_cache_mb;
-            m.cache_dir = cache_dir;
-            m.disk_cache_mb = disk_mb;
-            m.dir_pack_max_kb = dir_pack_max_kb;
-            m.file_info_timeout_ms = file_info_timeout_ms;
-            m.write_mode = write_mode;
-            m.sanitize();
-            target_desc = m.name.clone();
-        }
-        cfg.save_to_path(&state.config_path).err()
-    };
-    if let Some(e) = save_err {
+    // G10: Save a cloned candidate `ClientConfig` to disk FIRST before overwriting `state.config` in memory.
+    let mut target_desc = "默认模板".to_string();
+    let mut edited_mount_id: Option<String> = None;
+    let mut candidate = state.config.borrow().clone();
+    candidate.minimize_to_tray = want_min_tray;
+    candidate.theme_mode = theme_mode;
+    if sel_idx == 0 {
+        candidate.defaults = MountDefaults {
+            network_profile,
+            transport,
+            timeout_ms,
+            data_conns,
+            cache_mode,
+            ram_cache_mb,
+            cache_dir,
+            disk_cache_mb: disk_mb,
+            dir_pack_max_kb,
+            file_info_timeout_ms,
+            write_mode,
+        };
+        candidate.defaults.sanitize();
+    } else if let Some(m) = candidate.mounts.get_mut(sel_idx - 1) {
+        m.network_profile = network_profile;
+        m.transport = transport;
+        m.timeout_ms = timeout_ms;
+        m.data_conns = data_conns;
+        m.cache_mode = cache_mode;
+        m.ram_cache_mb = ram_cache_mb;
+        m.cache_dir = cache_dir;
+        m.disk_cache_mb = disk_mb;
+        m.dir_pack_max_kb = dir_pack_max_kb;
+        m.file_info_timeout_ms = file_info_timeout_ms;
+        m.write_mode = write_mode;
+        m.sanitize();
+        target_desc = m.name.clone();
+        edited_mount_id = Some(m.id.clone());
+    }
+    if let Err(e) = candidate.save_to_path(&state.config_path) {
         let _g = ModalGuard::enter(&state.modal_depth);
         msgbox_err(hwnd, "保存配置失败", &e);
         return;
     }
+    *state.config.borrow_mut() = candidate;
 
     if let Err(e) = autostart::set_autostart(want_autostart) {
         let _g = ModalGuard::enter(&state.modal_depth);
@@ -2203,16 +2341,18 @@ unsafe fn action_save_settings(hwnd: HWND, state: &AppState) {
     ));
     *state.status_hint.borrow_mut() = format!("设置已保存到 {}", state.config_path.display());
     load_settings_form(state);
+    refresh_tab1_listview(state);
     let _ = InvalidateRect(Some(hwnd), None, false);
     {
         let _g = ModalGuard::enter(&state.modal_depth);
-        msgbox_info(
-            hwnd,
-            "已保存",
-            &format!(
-                "已保存「{target_desc}」的设置。\n运行中的挂载将在下次重新挂载后生效。"
-            ),
-        );
+        let save_msg = match edited_mount_id {
+            None => "已保存默认模板设置（新建挂载将默认应用此参数）。".to_string(),
+            Some(ref id) if state.supervisor.is_running(id) => {
+                format!("已保存「{target_desc}」的设置。\n该挂载正在运行中，新参数将在重新挂载后生效。")
+            }
+            Some(_) => format!("已保存「{target_desc}」的设置。"),
+        };
+        msgbox_info(hwnd, "已保存", &save_msg);
     }
 }
 
@@ -2261,6 +2401,8 @@ unsafe fn apply_theme_to_controls(hwnd: HWND, state: &AppState) {
         lv_hdr,
         cb_stats,
         cb_set,
+        cb_set_net,
+        cb_set_tr,
         cb_write,
         cb_cache,
         cb_theme,
@@ -2274,6 +2416,8 @@ unsafe fn apply_theme_to_controls(hwnd: HWND, state: &AppState) {
             c.lv_header,
             c.cb_stats_target,
             c.cb_set_target,
+            c.cb_set_net_profile,
+            c.cb_set_transport,
             c.cb_set_write_mode,
             c.cb_set_cache_mode,
             c.cb_set_theme_mode,
@@ -2335,7 +2479,7 @@ unsafe fn apply_theme_to_controls(hwnd: HWND, state: &AppState) {
     } else {
         None
     };
-    for cb in [cb_stats, cb_set, cb_write, cb_cache, cb_theme] {
+    for cb in [cb_stats, cb_set, cb_set_net, cb_set_tr, cb_write, cb_cache, cb_theme] {
         set_control_theme(cb, cb_theme_name, None);
     }
 
@@ -2377,7 +2521,7 @@ unsafe fn populate_target_combos(state: &AppState) {
 
     // Tab 3 selector
     let _ = SendMessageW(cb_set, CB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
-    let def_w = to_wide("默认参数（新建挂载）");
+    let def_w = to_wide("默认模板（新建挂载）");
     let _ = SendMessageW(cb_set, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(def_w.as_ptr() as isize)));
     for m in &mounts {
         let item = format!("{} {} [{}]", m.mount, m.name, m.display_target());
@@ -2392,6 +2536,8 @@ unsafe fn populate_target_combos(state: &AppState) {
 unsafe fn load_settings_form(state: &AppState) {
     let sel = state.settings_selected_idx.get();
     let (
+        network_profile,
+        transport,
         timeout_ms,
         data_conns,
         cache_mode,
@@ -2408,6 +2554,8 @@ unsafe fn load_settings_form(state: &AppState) {
         if sel == 0 || sel > cfg.mounts.len() {
             let d = &cfg.defaults;
             (
+                d.network_profile,
+                d.transport,
                 d.timeout_ms,
                 d.data_conns,
                 d.cache_mode,
@@ -2423,6 +2571,8 @@ unsafe fn load_settings_form(state: &AppState) {
         } else {
             let m = &cfg.mounts[sel - 1];
             (
+                m.network_profile,
+                m.transport,
                 m.timeout_ms,
                 m.data_conns,
                 m.cache_mode,
@@ -2440,6 +2590,8 @@ unsafe fn load_settings_form(state: &AppState) {
 
     let auto_enabled = autostart::is_autostart_enabled();
     let (
+        cb_net,
+        cb_tr,
         ed_timeout,
         ed_conns,
         cb_cache,
@@ -2455,6 +2607,8 @@ unsafe fn load_settings_form(state: &AppState) {
     ) = {
         let c = state.controls.borrow();
         (
+            c.cb_set_net_profile,
+            c.cb_set_transport,
             c.ed_set_timeout,
             c.ed_set_conns,
             c.cb_set_cache_mode,
@@ -2470,6 +2624,18 @@ unsafe fn load_settings_form(state: &AppState) {
         )
     };
 
+    let _ = SendMessageW(
+        cb_net,
+        CB_SETCURSEL,
+        Some(WPARAM(network_profile.to_combo_idx())),
+        Some(LPARAM(0)),
+    );
+    let _ = SendMessageW(
+        cb_tr,
+        CB_SETCURSEL,
+        Some(WPARAM(transport.to_combo_idx())),
+        Some(LPARAM(0)),
+    );
     set_window_text(ed_timeout, &timeout_ms.to_string());
     set_window_text(ed_conns, &data_conns.to_string());
     let _ = SendMessageW(
@@ -2668,10 +2834,33 @@ unsafe fn refresh_tab1_listview(state: &AppState) {
                     _ => "--".to_string(),
                 };
                 let auto = if m.auto_mount { "是" } else { "否" };
+                let is_running = rt.map(|r| r.state.is_running()).unwrap_or(false);
+                let (active_np, active_tr) = if is_running {
+                    rt.and_then(|r| r.active_transport)
+                        .unwrap_or((m.network_profile, m.transport))
+                } else {
+                    (m.network_profile, m.transport)
+                };
+                let display_srv = if is_running {
+                    rt.map(|r| r.stats.server.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(m.server.as_str())
+                } else {
+                    m.server.as_str()
+                };
+                let pending_restart = is_running
+                    && ((active_np, active_tr) != (m.network_profile, m.transport)
+                        || display_srv != m.server);
+                let srv_label = format_server_with_transport(
+                    display_srv,
+                    active_np,
+                    active_tr,
+                    pending_restart,
+                );
                 [
                     m.name.clone(),
                     st.label_zh().to_string(),
-                    m.server.clone(),
+                    srv_label,
                     tgt_label,
                     m.mount.clone(),
                     rate,
@@ -2714,9 +2903,18 @@ unsafe fn refresh_tab2_views(state: &AppState) {
         let store = state.supervisor.store.lock();
         if let Some(ref id) = sel_id {
             if let Some(rt) = store.mounts.get(id) {
+                let proto_suffix = if rt.state.is_running() {
+                    rt.active_transport
+                        .and_then(|(np, tr)| format_transport_badge(np, tr, false))
+                        .map(|tag| format!(" {tag}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{}{}  |  连接: {}/{}  |  已运行: {}",
+                    "{}{}{}  |  连接: {}/{}  |  已运行: {}",
                     rt.state.label_zh(),
+                    proto_suffix,
                     if rt.read_only { " (只读)" } else { "" },
                     rt.stats.active_data_conns,
                     rt.stats.configured_data_conns,

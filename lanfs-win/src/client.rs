@@ -20,14 +20,13 @@ use crate::disk_cache::DiskCache;
 use crate::meta::{
     now_unix_ns, MetaTree, NodeSnapshot, NodeStat, ResolveResult, ResolveStatResult, WinNotifyItem,
 };
-use crate::net::{NetPool, RpcError};
+use crate::net::{NetPool, NetTransportOptions, RpcError};
+use crate::quic::QuicClientOptions;
 use crate::stats::{ClientState, ClientStats, NonBlockingStdoutWriter, StatsSnapshot};
 use crate::write_tracker::WriteTracker;
 
 /// Large-file (> dir_pack_max) sequential/initial fetch chunk (256 KiB = 4 x 64 KiB blocks).
 const LARGE_FETCH_CHUNK: u64 = 4 * CACHE_BLOCK_SIZE;
-/// Number of 256 KiB chunks to pipeline ahead in parallel across data connections (4 x 256 KiB = 1 MiB).
-const READAHEAD_CHUNKS: u64 = 4;
 /// Maximum single-file size eligible for `GET_DIR_PACK` batching (Tier 1 #1).
 /// Larger small files (e.g. 32 KiB) still cache whole-file in `RamCache`, but fetch in parallel
 /// via round-robin `PREAD` across all `data_conns` instead of serializing behind one dir-pack.
@@ -51,7 +50,7 @@ pub struct LanClient {
     writes: Arc<WriteTracker>,
     dir_pack_inflight: Arc<DashMap<u64, watch::Receiver<bool>>>,
     dir_packed_epoch: Arc<DashMap<u64, u64>>,
-    readahead_inflight: Arc<DashMap<(u64, u64), watch::Receiver<bool>>>,
+    readahead_inflight: Arc<DashMap<(u64, u64, u64, u64), watch::Receiver<bool>>>,
     notify_sink: Arc<RwLock<Option<NotifySink>>>,
     active_event_gen: Arc<AtomicU64>,
     resync_in_flight: Arc<AtomicBool>,
@@ -90,10 +89,11 @@ impl LanClient {
             Arc::new(DiskCache::disabled())
         };
         let stats = Arc::new(ClientStats::new(config.target.clone()));
-        let writes = Arc::new(WriteTracker::new());
+        let (global_write_lim, per_file_write_lim) = config.write_limits();
+        let writes = Arc::new(WriteTracker::with_limits(global_write_lim, per_file_write_lim));
         let dir_pack_inflight: Arc<DashMap<u64, watch::Receiver<bool>>> = Arc::new(DashMap::new());
         let dir_packed_epoch: Arc<DashMap<u64, u64>> = Arc::new(DashMap::new());
-        let readahead_inflight: Arc<DashMap<(u64, u64), watch::Receiver<bool>>> =
+        let readahead_inflight: Arc<DashMap<(u64, u64, u64, u64), watch::Receiver<bool>>> =
             Arc::new(DashMap::new());
         let notify_sink: Arc<RwLock<Option<NotifySink>>> = Arc::new(RwLock::new(None));
         let active_event_gen = Arc::new(AtomicU64::new(0));
@@ -101,12 +101,22 @@ impl LanClient {
             Arc::new(Mutex::new(None));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        let net = NetPool::new(
+        let transport_opts = NetTransportOptions {
+            transport: config.transport,
+            network_profile: config.network_profile,
+            quic: QuicClientOptions {
+                tls_fingerprint: config.tls_fingerprint.clone(),
+                tls_server_name: config.tls_server_name.clone(),
+                tls_insecure: config.tls_insecure,
+            },
+        };
+        let net = NetPool::new_with_options(
             config.server.clone(),
             config.target.clone(),
             config.token.clone(),
             config.data_conns,
             config.timeout_ms,
+            transport_opts,
             Arc::clone(&stats),
             event_tx,
         );
@@ -129,12 +139,15 @@ impl LanClient {
                       tree: GetMetaTreeResp,
                       statfs| {
                     let prev_epoch = meta_cb.epoch();
-                    cache_cb.clear();
-                    disk_cb.clear();
                     if prev_epoch != 0 && prev_epoch != ack.server_epoch {
-                        // New server epoch: old FIDs are invalid across restart; reset write tracker.
+                        // Server restarted (new epoch): old FIDs & cached blocks are obsolete.
+                        cache_cb.clear();
+                        disk_cb.clear();
                         writes_cb.clear_all();
                     }
+                    // Same-epoch reconnect preserves RAM/Disk cache: every cache entry is strictly
+                    // keyed by `(epoch, fid, change_seq)`, so any file modified while offline gets
+                    // a fresh `change_seq` from `GET_META_TREE` below and misses cleanly!
                     packed_cb.clear();
                     ra_cb.clear();
                     *rbuf_cb.lock() = None;
@@ -156,6 +169,7 @@ impl LanClient {
                     tracing::info!(
                         session_id = ack.session_id,
                         server_epoch = ack.server_epoch,
+                        same_epoch_cache_kept = (prev_epoch != 0 && prev_epoch == ack.server_epoch),
                         target = %ack.target_name,
                         read_only = ack.is_read_only(),
                         nodes = meta_cb.node_count(),
@@ -164,16 +178,14 @@ impl LanClient {
                 },
             );
 
-            let cache_open = Arc::clone(&cache);
-            let disk_open = Arc::clone(&disk_cache);
             let stats_open = Arc::clone(&stats);
             let writes_open = Arc::clone(&writes);
             let packed_open = Arc::clone(&dir_packed_epoch);
             let on_open = Arc::new(move |reason: &str| {
                 // Preserve sticky write errors on dirty/in-flight FIDs instead of silently erasing them.
+                // Do NOT wipe RAM/Disk cache here: `check_connected()` blocks all I/O while open,
+                // and `on_ready` preserves warm entries on same-epoch reconnect or clears on epoch change.
                 writes_open.fail_all_on_disconnect(reason);
-                cache_open.clear();
-                disk_open.clear();
                 packed_open.clear();
                 stats_open.set_last_error(reason);
                 stats_open.set_state(ClientState::CircuitOpen);
@@ -923,32 +935,33 @@ impl LanClient {
             }
         }
 
-        // Tier 2 #6: Unified demand + read-ahead deduplication on `(fid, cur_chunk)`.
-        // If another demand reader OR read-ahead task is already fetching `cur_chunk`, wait for it;
-        // otherwise register ourselves as the in-flight leader for `cur_chunk` when `seq_like`.
+        // Tier 2 #6 + C12: Unified demand + read-ahead deduplication keyed by
+        // `(epoch, session_gen, fid, cur_chunk)` so an old pre-reconnect task finishing
+        // late can NEVER remove a post-reconnect session's dedup entry.
         let cur_chunk = offset / LARGE_FETCH_CHUNK;
+        let op_gen = self.net.current_generation();
         let seq_like = offset == 0 || is_sequential;
         let mut _demand_guard: Option<ScopeGuard<Box<dyn FnOnce() + Send>>> = None;
 
-        let follower_rx = if seq_like {
-            match self.readahead_inflight.entry((fid, cur_chunk)) {
+        let ra_key = (node.epoch, op_gen, fid, cur_chunk);
+        let follower_rx = if seq_like && op_gen != 0 {
+            match self.readahead_inflight.entry(ra_key) {
                 dashmap::mapref::entry::Entry::Occupied(occ) => Some(occ.get().clone()),
                 dashmap::mapref::entry::Entry::Vacant(vac) => {
                     let (tx, rx) = watch::channel(false);
                     vac.insert(rx);
                     let ra_map = Arc::clone(&self.readahead_inflight);
-                    let key = (fid, cur_chunk);
                     _demand_guard = Some(ScopeGuard::new(Box::new(move || {
-                        ra_map.remove(&key);
+                        ra_map.remove(&ra_key);
                         let _ = tx.send(true);
                     })));
                     None
                 }
             }
+        } else if op_gen != 0 {
+            self.readahead_inflight.get(&ra_key).map(|r| r.clone())
         } else {
-            self.readahead_inflight
-                .get(&(fid, cur_chunk))
-                .map(|r| r.clone())
+            None
         };
 
         if let Some(mut rx) = follower_rx {
@@ -1178,8 +1191,13 @@ impl LanClient {
         {
             return;
         }
+        let op_gen = self.net.current_generation();
+        if op_gen == 0 {
+            return;
+        }
         let start_chunk = next_offset / LARGE_FETCH_CHUNK;
-        for k in 0..READAHEAD_CHUNKS {
+        let readahead_chunks = self.config.readahead_chunks();
+        for k in 0..readahead_chunks {
             let chunk_idx = start_chunk + k;
             let fetch_start = chunk_idx.saturating_mul(LARGE_FETCH_CHUNK);
             if fetch_start >= file_size {
@@ -1193,7 +1211,7 @@ impl LanClient {
             {
                 continue;
             }
-            let key = (fid, chunk_idx);
+            let key = (epoch, op_gen, fid, chunk_idx);
             let tx = match self.readahead_inflight.entry(key) {
                 dashmap::mapref::entry::Entry::Occupied(_) => continue,
                 dashmap::mapref::entry::Entry::Vacant(vac) => {
@@ -1214,6 +1232,7 @@ impl LanClient {
                 if client.writes.has_in_flight(fid)
                     || client.net.is_circuit_open()
                     || client.meta.epoch() != epoch
+                    || client.net.current_generation() != op_gen
                 {
                     return;
                 }
@@ -1232,6 +1251,7 @@ impl LanClient {
                 {
                     if !pr.data.is_empty()
                         && client.meta.epoch() == epoch
+                        && client.net.current_generation() == op_gen
                         && !client.writes.has_in_flight(fid)
                     {
                         client.store_aligned_blocks(
@@ -1517,9 +1537,16 @@ impl LanClient {
 
         let mut total_written = 0usize;
         let mut cur_off = eff_offset;
+        // C1: Cap async write chunks to `per_file_limit.min(global_limit).min(MAX_PWRITE_LEN)`
+        // so WAN/QUIC sync-close writes > 1 MiB / > 4 MiB split cleanly instead of hanging.
+        let max_chunk = if sync_wait {
+            MAX_PWRITE_LEN as usize
+        } else {
+            self.config.max_async_write_chunk()
+        };
 
         while total_written < write_len {
-            let chunk_len = (write_len - total_written).min(MAX_PWRITE_LEN as usize);
+            let chunk_len = (write_len - total_written).min(max_chunk);
             let slice = &data[total_written..total_written + chunk_len];
 
             if sync_wait {
@@ -1527,7 +1554,10 @@ impl LanClient {
                     .wait_overlapping(fid, cur_off, cur_off + chunk_len as u64)
                     .await;
                 let mut sent = 0usize;
+                let try_lz4 = self.config.compress_writes();
                 while sent < slice.len() {
+                    let sub = &slice[sent..];
+                    let compress = try_lz4 && lanfs_proto::looks_compressible_slice(sub);
                     let resp = self
                         .net
                         .call_pwrite_slice_rr(
@@ -1535,7 +1565,8 @@ impl LanClient {
                             fid,
                             cur_off + sent as u64,
                             wire_flags,
-                            &slice[sent..],
+                            sub,
+                            compress,
                         )
                         .await?;
                     match resp {
@@ -1569,10 +1600,25 @@ impl LanClient {
                 total_written += sent;
                 cur_off += sent as u64;
             } else {
-                // sync-close pipelined async write with per-FID overlap ordering, epoch pinning,
-                // zero-clone borrowed frame encoding, round-robin data-conn striping (Tier 1 #3 + Tier 2 #4),
+                // sync-close pipelined async write with per-FID overlap ordering, epoch + generation
+                // pinning (C3), zero-clone borrowed frame encoding, round-robin data-conn striping,
                 // and full short-write completion loop.
                 let ticket = self.writes.begin_async_write(fid, cur_off, chunk_len).await?;
+                if self.net.is_circuit_open() {
+                    let err = RpcError::Disconnected("circuit breaker open".into());
+                    ticket.finish(Some(err.clone()));
+                    return Err(err);
+                }
+                if self.meta.epoch() != op_epoch {
+                    ticket.finish(Some(RpcError::StaleEpoch));
+                    return Err(RpcError::StaleEpoch);
+                }
+                let op_gen = self.net.current_generation();
+                if op_gen == 0 {
+                    let err = RpcError::Disconnected("no active session".into());
+                    ticket.finish(Some(err.clone()));
+                    return Err(err);
+                }
                 let new_est_size = cur_off.saturating_add(chunk_len as u64);
                 self.meta
                     .update_after_write(op_epoch, fid, new_est_size, None, Some(now_unix_ns()));
@@ -1583,18 +1629,23 @@ impl LanClient {
                 let cache = Arc::clone(&self.cache);
                 let disk_cache = Arc::clone(&self.disk_cache);
                 let send_off = cur_off;
+                let try_lz4 = self.config.compress_writes();
 
                 tokio::spawn(async move {
                     let mut sent = 0usize;
                     let total_len = chunk.len();
                     while sent < total_len {
+                        let sub = &chunk[sent..];
+                        let compress = try_lz4 && lanfs_proto::looks_compressible_slice(sub);
                         let res = net
-                            .call_pwrite_slice_rr(
+                            .call_pwrite_slice_rr_pinned(
                                 Some(op_epoch),
+                                Some(op_gen),
                                 fid,
                                 send_off + sent as u64,
                                 pwrite_flags::NONE,
-                                &chunk[sent..],
+                                sub,
+                                compress,
                             )
                             .await;
                         match res {
@@ -1651,8 +1702,8 @@ impl LanClient {
     ) -> Result<Option<NodeSnapshot>, RpcError> {
         self.check_epoch(expected_epoch)?;
         self.rt.block_on(async {
-            let was_dirty = self.writes.drain_and_take_error(fid).await?;
-            if was_dirty || sync_data {
+            let dirty_rev = self.writes.drain_for_flush_take_error(fid).await?;
+            if dirty_rev.is_some() || sync_data {
                 let ep = if expected_epoch == 0 {
                     None
                 } else {
@@ -1660,12 +1711,25 @@ impl LanClient {
                 };
                 let resp = self
                     .net
-                    .call_data_for_fid(ep, fid, Request::Flush(FlushReq { fid, sync_data }), false)
+                    .call_data_for_fid_idempotent(
+                        ep,
+                        fid,
+                        Request::Flush(FlushReq { fid, sync_data }),
+                        false,
+                    )
                     .await?;
                 match resp {
                     Response::Flush(fl) => {
-                        self.meta
-                            .update_after_write(expected_epoch, fid, fl.size, Some(fl.change_seq), None);
+                        if let Some(rev) = dirty_rev {
+                            self.writes.clear_dirty_if_rev(fid, rev);
+                        }
+                        self.meta.update_after_write(
+                            expected_epoch,
+                            fid,
+                            fl.size,
+                            Some(fl.change_seq),
+                            None,
+                        );
                     }
                     other => {
                         return Err(RpcError::Protocol(format!(
@@ -1687,8 +1751,8 @@ impl LanClient {
         }
         self.check_epoch(expected_epoch)?;
         self.rt.block_on(async {
-            let was_dirty = self.writes.drain_preserve_error(fid).await?;
-            if was_dirty {
+            let dirty_rev = self.writes.drain_for_flush_preserve_error(fid).await?;
+            if let Some(rev) = dirty_rev {
                 let ep = if expected_epoch == 0 {
                     None
                 } else {
@@ -1696,7 +1760,7 @@ impl LanClient {
                 };
                 let resp = self
                     .net
-                    .call_data_for_fid(
+                    .call_data_for_fid_idempotent(
                         ep,
                         fid,
                         Request::Flush(FlushReq {
@@ -1707,6 +1771,7 @@ impl LanClient {
                     )
                     .await?;
                 if let Response::Flush(fl) = resp {
+                    self.writes.clear_dirty_if_rev(fid, rev);
                     self.meta.update_after_write(
                         expected_epoch,
                         fid,
@@ -1753,11 +1818,11 @@ impl LanClient {
                     break;
                 }
                 let res = tokio::time::timeout_at(deadline, async {
-                    let was_dirty = self.writes.drain_and_take_error(fid).await?;
-                    if was_dirty {
+                    let dirty_rev = self.writes.drain_for_flush_take_error(fid).await?;
+                    if let Some(rev) = dirty_rev {
                         let resp = self
                             .net
-                            .call_data_for_fid(
+                            .call_data_for_fid_idempotent(
                                 ep,
                                 fid,
                                 Request::Flush(FlushReq {
@@ -1769,6 +1834,7 @@ impl LanClient {
                             .await?;
                         match resp {
                             Response::Flush(fl) => {
+                                self.writes.clear_dirty_if_rev(fid, rev);
                                 self.meta.update_after_write(
                                     epoch,
                                     fid,
@@ -2567,6 +2633,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 4,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -2783,6 +2854,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 2,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -2973,6 +3049,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 4,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 32,
@@ -3145,6 +3226,11 @@ mod tests {
             target: "archive".into(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 2,
             cache_mode: crate::config::CacheMode::Hybrid,
             ram_cache_mb: 16,
@@ -3304,6 +3390,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 2,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -3443,6 +3534,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 2,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -3594,6 +3690,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 2,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -3743,6 +3844,11 @@ mod tests {
             target: String::new(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 4,
             cache_mode: crate::config::CacheMode::Ram,
             ram_cache_mb: 16,
@@ -3886,6 +3992,11 @@ mod tests {
             target: "hdd".into(),
             token: String::new(),
             list_targets: false,
+            network_profile: crate::config::NetworkProfile::Lan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
             data_conns: 4,
             cache_mode: CacheMode::None,
             ram_cache_mb: 256,
@@ -3919,5 +4030,529 @@ mod tests {
         assert_eq!(pread_calls.load(Ordering::SeqCst), 3);
         assert_eq!(client.cache().current_bytes(), 0);
         client.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quic_e2e_pinned_fingerprint_list_targets_rw_and_wrong_fp_reject() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let cert_dir = tempfile::tempdir().unwrap();
+        let cert_path = cert_dir.path().join("cert.pem");
+        let key_path = cert_dir.path().join("key.pem");
+        std::fs::write(root.path().join("hello.txt"), b"hello-over-quic-tls13-bbr").unwrap();
+
+        let srv = rt.block_on(async {
+            lanfs_server::LanFsServer::start(lanfs_server::ServerConfig {
+                root: root.path().to_path_buf(),
+                bind: "127.0.0.1:0".into(),
+                quic_enabled: true,
+                quic_bind: Some("127.0.0.1:0".into()),
+                tls_cert: Some(cert_path.clone()),
+                tls_key: Some(key_path.clone()),
+                token: Some("quic-secret".into()),
+                io_threads: 4,
+                fd_cache_capacity: 64,
+                watcher: lanfs_server::WatcherMode::Off,
+                sync_mode: lanfs_server::SyncMode::Relaxed,
+                ..lanfs_server::ServerConfig::default()
+            })
+            .await
+            .expect("start quic server")
+        });
+
+        let quic_addr = srv.quic_local_addr.expect("quic bound");
+        let fp = srv.quic_cert_fingerprint.clone().expect("quic fingerprint");
+        assert!(cert_path.is_file() && key_path.is_file());
+
+        // 1. LIST_TARGETS over QUIC with pinned fingerprint succeeds; tampered fingerprint fails.
+        let good_qopts = crate::quic::QuicClientOptions {
+            tls_fingerprint: fp.clone(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
+        };
+        let listed = rt
+            .block_on(crate::net::probe_list_targets_with_transport(
+                &quic_addr.to_string(),
+                "quic-secret",
+                crate::config::TransportMode::Quic,
+                &good_qopts,
+                std::time::Duration::from_secs(5),
+            ))
+            .expect("quic list_targets with pinned fp");
+        assert!(!listed.targets.is_empty());
+
+        let bad_qopts = crate::quic::QuicClientOptions {
+            tls_fingerprint: lanfs_proto::format_sha256_fingerprint(&[0x11; 32]),
+            tls_server_name: String::new(),
+            tls_insecure: false,
+        };
+        assert!(
+            rt.block_on(crate::net::probe_list_targets_with_transport(
+                &quic_addr.to_string(),
+                "quic-secret",
+                crate::config::TransportMode::Quic,
+                &bad_qopts,
+                std::time::Duration::from_secs(5),
+            ))
+            .is_err(),
+            "wrong SHA-256 fingerprint must be rejected during TLS 1.3 handshake"
+        );
+
+        // 2. Full LanClient session over QUIC + WAN profile with pinned fingerprint
+        let cfg = Config {
+            server: quic_addr.to_string(),
+            mount: "Z:".into(),
+            target: String::new(),
+            token: "quic-secret".into(),
+            list_targets: false,
+            network_profile: crate::config::NetworkProfile::Wan,
+            transport: crate::config::TransportMode::Quic,
+            tls_fingerprint: fp,
+            tls_server_name: String::new(),
+            tls_insecure: false,
+            data_conns: 4,
+            cache_mode: CacheMode::Ram,
+            ram_cache_mb: 16,
+            cache_dir: None,
+            disk_cache_mb: 0,
+            timeout_ms: 8000,
+            dir_pack_max_kb: 32,
+            file_info_timeout_ms: 1000,
+            dir_info_timeout_ms: 0,
+            write_mode: WriteMode::SyncClose,
+            threads: 4,
+            stats_interval_ms: 0,
+        };
+        let client = LanClient::new(cfg, rt.handle().clone());
+        client.connect_initial().expect("quic connect_initial");
+        let epoch = client.meta().epoch();
+
+        // Read existing file
+        let entry = match client.resolve_path("\\hello.txt").unwrap() {
+            ResolveResult::Found(n) => n,
+            other => panic!("expected hello.txt Found, got {other:?}"),
+        };
+        let mut rbuf = vec![0u8; 64];
+        let n = client
+            .read_file(epoch, entry.fid, 0, &mut rbuf, false, false)
+            .unwrap();
+        assert_eq!(&rbuf[..n], b"hello-over-quic-tls13-bbr");
+
+        // Write 256 KiB compressible payload (exercises WAN LZ4 PWrite) and verify on disk
+        let created = client
+            .create_node(epoch, ROOT_FID, "wan_upload.txt".into(), false, 0o644, true, false)
+            .unwrap();
+        let payload = b"LanFS QUIC TLS 1.3 BBR compressible WAN payload!\n".repeat(5400);
+        let (wn, _) = client
+            .write_file(epoch, created.fid, 0, &payload, false, false, false)
+            .unwrap();
+        assert_eq!(wn, payload.len());
+        client.flush_file(epoch, created.fid, true).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("wan_upload.txt")).unwrap(),
+            payload
+        );
+
+        let mut verify_buf = vec![0u8; payload.len()];
+        let rn = client
+            .read_file(epoch, created.fid, 0, &mut verify_buf, true, true)
+            .unwrap();
+        assert_eq!(rn, payload.len());
+        assert_eq!(verify_buf, payload);
+
+        client.shutdown();
+        rt.block_on(srv.shutdown());
+    }
+
+    #[test]
+    fn wan_single_data_lane_drop_retries_and_same_epoch_preserves_cache() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+
+        let dropped_once = Arc::new(AtomicBool::new(false));
+        let drop_flag = Arc::clone(&dropped_once);
+        let pread_success = Arc::new(AtomicUsize::new(0));
+        let pread_ok_srv = Arc::clone(&pread_success);
+
+        let addr = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let df = Arc::clone(&drop_flag);
+                    let pok = Arc::clone(&pread_ok_srv);
+                    tokio::spawn(async move {
+                        let mut is_data = false;
+                        while let Ok(Some(frame)) = WireFrame::read_async_opt(&mut stream).await {
+                            let Ok(DecodedFrame::Request { req_id, request }) =
+                                DecodedFrame::decode(&frame)
+                            else {
+                                break;
+                            };
+                            let resp = match request {
+                                Request::Hello(h) => {
+                                    is_data = h.channel_kind == lanfs_proto::ChannelKind::Data;
+                                    Response::HelloAck(HelloAck {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        channel_kind: h.channel_kind,
+                                        session_id: 42,
+                                        server_epoch: 777,
+                                        capabilities: h.capabilities,
+                                        root_fid: ROOT_FID,
+                                        max_frame_payload: lanfs_proto::MAX_FRAME_PAYLOAD,
+                                        target_name: "default".into(),
+                                        read_only: false,
+                                    })
+                                }
+                                Request::Ping(p) => Response::Pong(PongResp {
+                                    timestamp_ns: p.timestamp_ns,
+                                    seq: p.seq,
+                                    server_time_ns: 1,
+                                }),
+                                Request::StatFs(_) => Response::StatFs(lanfs_proto::StatFsResp {
+                                    total_bytes: 1_000_000,
+                                    free_bytes: 500_000,
+                                    avail_bytes: 500_000,
+                                    total_files: 100,
+                                    free_files: 90,
+                                    block_size: 4096,
+                                }),
+                                Request::GetMetaTree(_) => Response::GetMetaTree(GetMetaTreeResp {
+                                    root_fid: ROOT_FID,
+                                    snapshot_seq: 1,
+                                    next_cursor: 0,
+                                    entries: vec![
+                                        mk_entry(ROOT_FID, ROOT_FID, "", true, 0, 1),
+                                        mk_entry(50, ROOT_FID, "resilient.bin", false, 4096, 9),
+                                    ],
+                                }),
+                                Request::PRead(req) => {
+                                    if is_data
+                                        && df
+                                            .compare_exchange(
+                                                false,
+                                                true,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                    {
+                                        // Simulate a sudden single-lane RST mid-RPC!
+                                        drop(stream);
+                                        return;
+                                    }
+                                    pok.fetch_add(1, Ordering::SeqCst);
+                                    Response::PRead(PReadResp {
+                                        change_seq: 9,
+                                        eof: true,
+                                        data: vec![0xCD; req.len.min(4096) as usize],
+                                    })
+                                }
+                                _ => continue,
+                            };
+                            let out = resp.encode_frame(req_id, false).unwrap();
+                            if out.write_async(&mut stream).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            addr
+        });
+
+        let cfg = Config {
+            server: addr.to_string(),
+            mount: "Z:".into(),
+            target: String::new(),
+            token: String::new(),
+            list_targets: false,
+            network_profile: crate::config::NetworkProfile::Wan,
+            transport: crate::config::TransportMode::Tcp,
+            tls_fingerprint: String::new(),
+            tls_server_name: String::new(),
+            tls_insecure: false,
+            data_conns: 3,
+            cache_mode: CacheMode::Ram,
+            ram_cache_mb: 16,
+            cache_dir: None,
+            disk_cache_mb: 0,
+            timeout_ms: 4000,
+            dir_pack_max_kb: 0,
+            file_info_timeout_ms: 1000,
+            dir_info_timeout_ms: 0,
+            write_mode: WriteMode::SyncClose,
+            threads: 4,
+            stats_interval_ms: 0,
+        };
+        let client = LanClient::new(cfg, rt.handle().clone());
+        client.connect_initial().unwrap();
+        let epoch = client.meta().epoch();
+
+        // First PRead hits a lane that immediately drops -> retries transparently on a healthy lane!
+        let mut buf = vec![0u8; 4096];
+        let n = client
+            .read_file(epoch, 50, 0, &mut buf, false, false)
+            .expect("single data-lane drop must recover transparently");
+        assert_eq!(n, 4096);
+        assert!(buf.iter().all(|&b| b == 0xCD));
+        assert!(dropped_once.load(Ordering::SeqCst));
+        assert!(!client.net().is_circuit_open(), "single lane drop must not trip circuit");
+        assert!(client.cache().current_bytes() >= 4096);
+
+        // Even after a full circuit trip + same-epoch reconnect, RAM cache is preserved!
+        client.net().trip_circuit(1, "transient wan outage");
+        let mut reconnected = false;
+        for _ in 0..80 {
+            if !client.net().is_circuit_open() && client.meta().epoch() == 777 {
+                reconnected = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(reconnected, "client should auto-reconnect to same server_epoch");
+        assert!(
+            client.cache().current_bytes() >= 4096,
+            "same-epoch reconnect must preserve valid RAM cache entries"
+        );
+        client.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wan_sync_close_write_over_4mib_completes_without_hanging_c1() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let srv = rt.block_on(async {
+            lanfs_server::LanFsServer::start(lanfs_server::ServerConfig {
+                root: root.path().to_path_buf(),
+                bind: "127.0.0.1:0".into(),
+                quic_enabled: true,
+                quic_bind: Some("127.0.0.1:0".into()),
+                token: Some("wan-c1-tok".into()),
+                io_threads: 4,
+                fd_cache_capacity: 64,
+                watcher: lanfs_server::WatcherMode::Off,
+                sync_mode: lanfs_server::SyncMode::Relaxed,
+                ..lanfs_server::ServerConfig::default()
+            })
+            .await
+            .expect("start server for C1 test")
+        });
+
+        let quic_addr = srv.quic_local_addr.expect("quic bound");
+        let fp = srv.quic_cert_fingerprint.clone().expect("quic fp");
+        let cfg = Config {
+            server: quic_addr.to_string(),
+            mount: "Z:".into(),
+            target: String::new(),
+            token: "wan-c1-tok".into(),
+            list_targets: false,
+            network_profile: crate::config::NetworkProfile::Wan,
+            transport: crate::config::TransportMode::Quic,
+            tls_fingerprint: fp,
+            tls_server_name: String::new(),
+            tls_insecure: false,
+            data_conns: 4,
+            cache_mode: CacheMode::Ram,
+            ram_cache_mb: 16,
+            cache_dir: None,
+            disk_cache_mb: 0,
+            timeout_ms: 8000,
+            dir_pack_max_kb: 32,
+            file_info_timeout_ms: 1000,
+            dir_info_timeout_ms: 0,
+            write_mode: WriteMode::SyncClose,
+            threads: 4,
+            stats_interval_ms: 0,
+        };
+        assert_eq!(cfg.max_async_write_chunk(), 1024 * 1024);
+
+        let client = LanClient::new(cfg, rt.handle().clone());
+        client.connect_initial().expect("connect_initial");
+        let epoch = client.meta().epoch();
+
+        let created = client
+            .create_node(epoch, ROOT_FID, "big_wan_6mib.bin".into(), false, 0o644, true, false)
+            .unwrap();
+
+        // Single 6 MiB sync-close write (> 4 MiB WAN global limit and > 1 MiB per-file limit)
+        let size = 6 * 1024 * 1024;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let (wn, _) = client
+            .write_file(epoch, created.fid, 0, &payload, false, false, false)
+            .expect("6 MiB WAN sync-close write must not hang");
+        assert_eq!(wn, size);
+        client
+            .flush_file(epoch, created.fid, true)
+            .expect("flush 6 MiB file");
+
+        let on_disk = std::fs::read(root.path().join("big_wan_6mib.bin")).unwrap();
+        assert_eq!(on_disk.len(), size);
+        assert_eq!(on_disk, payload);
+
+        client.shutdown();
+        rt.block_on(srv.shutdown());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quic_unauthenticated_idle_peer_closed_on_deadline_and_per_ip_capped_s1() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(4)
+            .build()
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        rt.block_on(async {
+            let shared_io = Arc::new(tokio::sync::Semaphore::new(16));
+            let st = lanfs_server::state::ServerState::new_for_target(
+                lanfs_server::state::TargetInit {
+                    name: "default".into(),
+                    path: root.path().to_path_buf(),
+                    description: String::new(),
+                    read_only: false,
+                    uid: None,
+                    gid: None,
+                },
+                1,
+                Some("secret-s1".into()),
+                lanfs_server::SyncMode::Relaxed,
+                32,
+                shared_io,
+            )
+            .unwrap();
+            let mut map = std::collections::HashMap::new();
+            map.insert("default".to_string(), st);
+            let hub = lanfs_server::ServerHub::new(1, Some("secret-s1".into()), "default".into(), map);
+            let limiter = Arc::new(lanfs_server::server::AuthRateLimiter::new());
+            let qep = lanfs_server::quic::bind_quic_endpoint("127.0.0.1:0", None, None).unwrap();
+            let addr = qep.local_addr;
+            let fp = qep.cert_fingerprint.clone();
+            let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+
+            let accept_task = tokio::spawn(lanfs_server::quic::run_quic_accept_loop_with_auth_timeout(
+                qep.endpoint,
+                hub,
+                limiter,
+                shut_rx,
+                std::time::Duration::from_millis(350),
+            ));
+
+            let qopts = crate::quic::QuicClientOptions {
+                tls_fingerprint: fp,
+                tls_server_name: String::new(),
+                tls_insecure: false,
+            };
+
+            // 1. Connect over QUIC TLS 1.3 and sit idle without authenticating -> server MUST close within ~350ms!
+            let (ep1, conn1) = crate::quic::connect_quic(
+                addr,
+                &addr.to_string(),
+                &qopts,
+                std::time::Duration::from_secs(3),
+            )
+            .await
+            .expect("TLS 1.3 handshake succeeds");
+            let closed_err = tokio::time::timeout(std::time::Duration::from_secs(3), conn1.closed())
+                .await
+                .expect("unauthenticated idle QUIC connection must be closed promptly by server");
+            match closed_err {
+                quinn::ConnectionError::ApplicationClosed(ac) => {
+                    assert_eq!(ac.error_code, quinn::VarInt::from_u32(1));
+                    assert_eq!(ac.reason.as_ref(), b"auth timeout");
+                }
+                other => panic!("expected ApplicationClosed(1, auth timeout), got {other:?}"),
+            }
+            ep1.close(quinn::VarInt::from_u32(0), b"done");
+
+            // 2. Open 8 concurrent unauthenticated QUIC connections from same IP; 9th MUST be refused!
+            // Start a second endpoint with longer timeout (2s) so the first 8 stay open while 9th connects.
+            let qep2 = lanfs_server::quic::bind_quic_endpoint("127.0.0.1:0", None, None).unwrap();
+            let addr2 = qep2.local_addr;
+            let fp2 = qep2.cert_fingerprint.clone();
+            let (shut_tx2, shut_rx2) = tokio::sync::watch::channel(false);
+            let st2 = lanfs_server::state::ServerState::new_for_target(
+                lanfs_server::state::TargetInit {
+                    name: "default".into(),
+                    path: root.path().to_path_buf(),
+                    description: String::new(),
+                    read_only: false,
+                    uid: None,
+                    gid: None,
+                },
+                2,
+                Some("secret-s1".into()),
+                lanfs_server::SyncMode::Relaxed,
+                32,
+                Arc::new(tokio::sync::Semaphore::new(16)),
+            )
+            .unwrap();
+            let mut map2 = std::collections::HashMap::new();
+            map2.insert("default".to_string(), st2);
+            let hub2 = lanfs_server::ServerHub::new(2, Some("secret-s1".into()), "default".into(), map2);
+            let accept_task2 = tokio::spawn(lanfs_server::quic::run_quic_accept_loop_with_auth_timeout(
+                qep2.endpoint,
+                hub2,
+                Arc::new(lanfs_server::server::AuthRateLimiter::new()),
+                shut_rx2,
+                std::time::Duration::from_secs(5),
+            ));
+            let qopts2 = crate::quic::QuicClientOptions {
+                tls_fingerprint: fp2,
+                tls_server_name: String::new(),
+                tls_insecure: false,
+            };
+            let mut held = Vec::new();
+            for _ in 0..8 {
+                let pair = crate::quic::connect_quic(
+                    addr2,
+                    &addr2.to_string(),
+                    &qopts2,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+                .expect("within per-IP unauth cap");
+                held.push(pair);
+            }
+            let ninth = crate::quic::connect_quic(
+                addr2,
+                &addr2.to_string(),
+                &qopts2,
+                std::time::Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                ninth.is_err(),
+                "9th concurrent unauthenticated QUIC connection from same IP must be refused"
+            );
+
+            for (ep, c) in held {
+                c.close(quinn::VarInt::from_u32(0), b"cleanup");
+                ep.close(quinn::VarInt::from_u32(0), b"cleanup");
+            }
+            let _ = shut_tx.send(true);
+            let _ = shut_tx2.send(true);
+            let _ = accept_task.await;
+            let _ = accept_task2.await;
+        });
     }
 }

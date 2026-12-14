@@ -1,17 +1,20 @@
 //! Multi-stream pipelined TCP server with full-duplex response/event multiplexing.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lanfs_proto::{
-    capabilities, frame_flags, ChannelKind, DecodedFrame, DirPackEntry, ErrorPayload, EvtResyncDir,
-    FrameHeader, HelloAck, LanError, OpCode, PongResp, Request, Response, ServerEvent, WireFrame,
-    FRAME_MAGIC, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, ROOT_FID,
+    capabilities, frame_flags, looks_compressible_any_len, looks_compressible_slice, ChannelKind,
+    DecodedFrame, DirPackEntry, ErrorPayload, EvtResyncDir, FrameHeader, HelloAck, LanError,
+    OpCode, PongResp, Request, Response, ServerEvent, WireFrame, FRAME_HEADER_LEN, FRAME_MAGIC,
+    MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, ROOT_FID,
 };
+use parking_lot::Mutex;
 use socket2::SockRef;
-use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
@@ -22,7 +25,9 @@ use crate::fs_ops::{
     dispatch_fs_request, handle_pread_cached, handle_pwrite_cached, now_unix_ns,
     pwrite_requires_sync,
 };
+use crate::metrics::SessionMetrics;
 use crate::state::{ServerHub, ServerState};
+use crate::status_schema::ClientTransport;
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
@@ -35,6 +40,156 @@ const WRITER_MAX_BATCH_FRAMES: usize = 16;
 const INLINE_FAST_PATH_MAX_BYTES: usize = 16 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_RATE_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILS_PER_IP: u32 = 20;
+const AUTH_TRACKER_MAX_IPS: usize = 4096;
+
+/// Result of an atomic rate-limited authentication check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthCheckResult {
+    Allowed,
+    InvalidToken,
+    RateLimited,
+}
+
+struct AuthLimiterInner {
+    entries: HashMap<IpAddr, (u32, Instant)>,
+    /// Shared bounded failure bucket used ONLY when `entries` is completely full of active bans,
+    /// ensuring active bans are never evicted while overflow brute-force attempts remain bounded.
+    overflow: Option<(u32, Instant)>,
+}
+
+/// Bounded per-IP pre-authentication failure rate limiter protecting public-facing servers
+/// against token brute-forcing without allocating unbounded memory or evicting active bans.
+pub struct AuthRateLimiter {
+    inner: Mutex<AuthLimiterInner>,
+}
+
+impl AuthRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(AuthLimiterInner {
+                entries: HashMap::new(),
+                overflow: None,
+            }),
+        }
+    }
+
+    fn is_blocked_inner(g: &mut AuthLimiterInner, ip: IpAddr, now: Instant) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        if let Some(&(count, since)) = g.entries.get(&ip) {
+            if now.saturating_duration_since(since) >= AUTH_RATE_WINDOW {
+                g.entries.remove(&ip);
+            } else {
+                return count >= AUTH_MAX_FAILS_PER_IP;
+            }
+        }
+        if let Some((cnt, since)) = g.overflow {
+            if now.saturating_duration_since(since) >= AUTH_RATE_WINDOW {
+                g.overflow = None;
+            } else if g.entries.len() >= AUTH_TRACKER_MAX_IPS && cnt >= AUTH_MAX_FAILS_PER_IP {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_failure_inner(g: &mut AuthLimiterInner, ip: IpAddr, now: Instant) {
+        if ip.is_loopback() {
+            return;
+        }
+        if let Some(entry) = g.entries.get_mut(&ip) {
+            if now.saturating_duration_since(entry.1) >= AUTH_RATE_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            return;
+        }
+        if g.entries.len() >= AUTH_TRACKER_MAX_IPS {
+            g.entries
+                .retain(|_, (_, since)| now.saturating_duration_since(*since) < AUTH_RATE_WINDOW);
+            if g.entries.len() >= AUTH_TRACKER_MAX_IPS {
+                // Only evict a non-banned entry; NEVER drop an active ban!
+                if let Some(evict_ip) = g
+                    .entries
+                    .iter()
+                    .filter(|(_, (count, _))| *count < AUTH_MAX_FAILS_PER_IP)
+                    .min_by_key(|(_, (_, since))| *since)
+                    .map(|(&k, _)| k)
+                {
+                    g.entries.remove(&evict_ip);
+                } else {
+                    // Table is 100% full of active bans: fail closed via bounded overflow bucket.
+                    match g.overflow.as_mut() {
+                        Some((cnt, since))
+                            if now.saturating_duration_since(*since) < AUTH_RATE_WINDOW =>
+                        {
+                            *cnt = cnt.saturating_add(1);
+                        }
+                        _ => {
+                            g.overflow = Some((1, now));
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        g.entries.insert(ip, (1, now));
+    }
+
+    pub fn is_blocked(&self, ip: IpAddr) -> bool {
+        if ip.is_loopback() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut g = self.inner.lock();
+        Self::is_blocked_inner(&mut g, ip, now)
+    }
+
+    /// Atomically checks rate limit, runs `verify`, and updates failure/success state under one
+    /// mutex so parallel streams (e.g. 64 concurrent QUIC streams) cannot bypass `AUTH_MAX_FAILS_PER_IP`.
+    pub fn check_and_verify(
+        &self,
+        ip: IpAddr,
+        verify: impl FnOnce() -> bool,
+    ) -> AuthCheckResult {
+        let now = Instant::now();
+        let mut g = self.inner.lock();
+        if Self::is_blocked_inner(&mut g, ip, now) {
+            return AuthCheckResult::RateLimited;
+        }
+        if verify() {
+            g.entries.remove(&ip);
+            AuthCheckResult::Allowed
+        } else {
+            Self::record_failure_inner(&mut g, ip, now);
+            AuthCheckResult::InvalidToken
+        }
+    }
+
+    pub fn record_failure(&self, ip: IpAddr) {
+        if ip.is_loopback() {
+            return;
+        }
+        let now = Instant::now();
+        let mut g = self.inner.lock();
+        Self::record_failure_inner(&mut g, ip, now);
+    }
+
+    pub fn record_success(&self, ip: IpAddr) {
+        let mut g = self.inner.lock();
+        g.entries.remove(&ip);
+    }
+}
+
+impl Default for AuthRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 fn configure_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
@@ -49,6 +204,7 @@ fn configure_tcp_stream(stream: &TcpStream) {
 pub async fn run_accept_loop(
     listener: TcpListener,
     hub: Arc<ServerHub>,
+    auth_limiter: Arc<AuthRateLimiter>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let local = listener.local_addr().ok();
@@ -82,10 +238,24 @@ pub async fn run_accept_loop(
                         };
                         configure_tcp_stream(&stream);
                         let h = Arc::clone(&hub);
+                        let lim = Arc::clone(&auth_limiter);
                         let srx = shutdown_rx.clone();
                         conn_tasks.spawn(async move {
                             let _conn_permit = global_conn_permit;
-                            if let Err(e) = handle_connection(stream, peer, h, srx).await {
+                            let (read_half, write_half) = stream.into_split();
+                            if let Err(e) = handle_stream(
+                                read_half,
+                                write_half,
+                                peer,
+                                ClientTransport::Tcp,
+                                h,
+                                lim,
+                                srx,
+                                None,
+                                None,
+                            )
+                            .await
+                            {
                                 debug!(%peer, error = %e, "connection closed");
                             }
                         });
@@ -107,8 +277,8 @@ pub async fn run_accept_loop(
     conn_tasks.abort_all();
 }
 
-async fn write_error_and_flush(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+async fn write_error_and_flush<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     op: OpCode,
     req_id: u64,
     code: LanError,
@@ -125,8 +295,8 @@ async fn write_error_and_flush(
     .await;
 }
 
-async fn write_handshake_frame(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+async fn write_handshake_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     frame: &WireFrame,
     label: &str,
 ) -> Result<(), String> {
@@ -147,13 +317,26 @@ async fn write_handshake_frame(
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
+pub(crate) async fn handle_stream<R, W>(
+    read_half: R,
+    mut writer: W,
     peer: SocketAddr,
+    transport: ClientTransport,
     hub: Arc<ServerHub>,
+    auth_limiter: Arc<AuthRateLimiter>,
     mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(), String> {
-    let (read_half, mut writer) = stream.into_split();
+    on_authenticated: Option<Arc<dyn Fn() + Send + Sync>>,
+    live_peer_fn: Option<Arc<dyn Fn() -> SocketAddr + Send + Sync>>,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if auth_limiter.is_blocked(peer.ip()) {
+        warn!(%peer, "rejecting stream from rate-limited IP");
+        let _ = writer.shutdown().await;
+        return Err("peer rate-limited after repeated authentication failures".into());
+    }
     let mut reader = BufReader::with_capacity(READER_BUF_CAP, read_half);
 
     // 1. Pre-handshake phase: supports standalone LIST_TARGETS probe(s) and HELLO
@@ -199,16 +382,33 @@ async fn handle_connection(
                     .await;
                     return Err("excessive pre-handshake LIST_TARGETS".into());
                 }
-                if !hub.verify_token(&lt.auth_token) {
-                    write_error_and_flush(
-                        &mut writer,
-                        OpCode::ListTargets,
-                        req_id,
-                        LanError::PermissionDenied,
-                        "invalid auth token",
-                    )
-                    .await;
-                    return Err("LIST_TARGETS authentication failed".into());
+                match auth_limiter.check_and_verify(peer.ip(), || hub.verify_token(&lt.auth_token)) {
+                    AuthCheckResult::Allowed => {}
+                    AuthCheckResult::RateLimited => {
+                        warn!(%peer, "rejecting LIST_TARGETS from rate-limited IP");
+                        write_error_and_flush(
+                            &mut writer,
+                            OpCode::ListTargets,
+                            req_id,
+                            LanError::PermissionDenied,
+                            "too many failed authentication attempts",
+                        )
+                        .await;
+                        let _ = writer.shutdown().await;
+                        return Err("LIST_TARGETS peer rate-limited".into());
+                    }
+                    AuthCheckResult::InvalidToken => {
+                        write_error_and_flush(
+                            &mut writer,
+                            OpCode::ListTargets,
+                            req_id,
+                            LanError::PermissionDenied,
+                            "invalid auth token",
+                        )
+                        .await;
+                        let _ = writer.shutdown().await;
+                        return Err("LIST_TARGETS authentication failed".into());
+                    }
                 }
                 let resp = Response::ListTargets(hub.list_targets());
                 let wf = resp
@@ -258,57 +458,91 @@ async fn handle_connection(
         return Err("protocol version mismatch".into());
     }
 
-    if !hub.verify_token(&hello.auth_token) {
-        write_error_and_flush(
-            &mut writer,
-            OpCode::Hello,
-            hello_req_id,
-            LanError::PermissionDenied,
-            "invalid auth token",
-        )
-        .await;
-        return Err("authentication failed".into());
+    match auth_limiter.check_and_verify(peer.ip(), || hub.verify_token(&hello.auth_token)) {
+        AuthCheckResult::Allowed => {}
+        AuthCheckResult::RateLimited => {
+            warn!(%peer, "rejecting HELLO from rate-limited IP");
+            write_error_and_flush(
+                &mut writer,
+                OpCode::Hello,
+                hello_req_id,
+                LanError::PermissionDenied,
+                "too many failed authentication attempts",
+            )
+            .await;
+            let _ = writer.shutdown().await;
+            return Err("peer rate-limited after repeated authentication failures".into());
+        }
+        AuthCheckResult::InvalidToken => {
+            write_error_and_flush(
+                &mut writer,
+                OpCode::Hello,
+                hello_req_id,
+                LanError::PermissionDenied,
+                "invalid auth token",
+            )
+            .await;
+            let _ = writer.shutdown().await;
+            return Err("authentication failed".into());
+        }
     }
 
     let use_lz4 = (hello.capabilities & capabilities::LZ4) != 0;
     let channel_kind = hello.channel_kind;
 
-    let (session_id, state, control_evts, mut data_cancel_rx) = match channel_kind {
-        ChannelKind::Control => match hub.create_control_session(&hello.target, hello.capabilities)
-        {
-            Ok((sid, target_state, evt_rx, needs_resync)) => {
-                (sid, target_state, Some((evt_rx, needs_resync)), None)
-            }
-            Err(code) => {
-                write_error_and_flush(
-                    &mut writer,
-                    OpCode::Hello,
-                    hello_req_id,
-                    code,
-                    format!("unknown export target {:?}", hello.target),
-                )
-                .await;
-                return Err(format!("unknown target {:?}", hello.target));
-            }
-        },
-        ChannelKind::Data => match hub.attach_data_session(hello.session_id, &hello.target) {
-            Ok((target_state, cancel_rx)) => (hello.session_id, target_state, None, Some(cancel_rx)),
-            Err(code) => {
-                write_error_and_flush(
-                    &mut writer,
-                    OpCode::Hello,
-                    hello_req_id,
-                    code,
-                    format!(
-                        "invalid session_id {} or target mismatch for Data channel",
-                        hello.session_id
-                    ),
-                )
-                .await;
-                return Err("unknown session_id or target mismatch for Data channel".into());
-            }
-        },
-    };
+    let initial_peer = live_peer_fn.as_ref().map(|f| f()).unwrap_or(peer);
+    let (session_id, state, control_evts, mut data_cancel_rx, session_metrics, mut data_guard) =
+        match channel_kind {
+            ChannelKind::Control => match hub.create_control_session(
+                &hello.target,
+                hello.capabilities,
+                initial_peer,
+                transport,
+            ) {
+                Ok((sid, target_state, evt_rx, needs_resync, sm)) => {
+                    (sid, target_state, Some((evt_rx, needs_resync)), None, sm, None)
+                }
+                Err(code) => {
+                    write_error_and_flush(
+                        &mut writer,
+                        OpCode::Hello,
+                        hello_req_id,
+                        code,
+                        format!("unknown export target {:?}", hello.target),
+                    )
+                    .await;
+                    return Err(format!("unknown target {:?}", hello.target));
+                }
+            },
+            ChannelKind::Data => match hub.attach_data_session(hello.session_id, &hello.target) {
+                Ok((target_state, cancel_rx, guard)) => {
+                    let sm = Arc::clone(guard.metrics());
+                    sm.update_peer_addr(initial_peer);
+                    (
+                        hello.session_id,
+                        target_state,
+                        None,
+                        Some(cancel_rx),
+                        sm,
+                        Some(guard),
+                    )
+                }
+                Err(code) => {
+                    write_error_and_flush(
+                        &mut writer,
+                        OpCode::Hello,
+                        hello_req_id,
+                        code,
+                        format!(
+                            "invalid session_id {} or target mismatch for Data channel",
+                            hello.session_id
+                        ),
+                    )
+                    .await;
+                    return Err("unknown session_id or target mismatch for Data channel".into());
+                }
+            },
+        };
 
     // Guard ensuring Control session cleanup even on abrupt disconnect/panic
     struct SessionCleanup {
@@ -329,6 +563,10 @@ async fn handle_connection(
         is_control: channel_kind == ChannelKind::Control,
     };
 
+    if let Some(ref cb) = on_authenticated {
+        cb();
+    }
+
     // Send HelloAck BEFORE starting pipelined reader/writer
     let ack = Response::HelloAck(HelloAck {
         protocol_version: PROTOCOL_VERSION,
@@ -346,6 +584,15 @@ async fn handle_connection(
         .map_err(|e| format!("failed to encode HelloAck: {e}"))?;
     write_handshake_frame(&mut writer, &ack_frame, "HelloAck").await?;
 
+    // A17: Activate DataStreamGuard ONLY AFTER HelloAck succeeds (and if Control session is still alive)
+    // so stalled or failed Data handshakes never inflate `data_streams`.
+    if data_cancel_rx.as_ref().map(|rx| *rx.borrow()).unwrap_or(false) {
+        return Ok(());
+    }
+    if let Some(ref mut g) = data_guard {
+        g.activate();
+    }
+
     debug!(
         %peer,
         ?channel_kind,
@@ -356,11 +603,22 @@ async fn handle_connection(
         "session handshake complete"
     );
 
-    // 2. Spawn dedicated batched outbound writer task (multiplexes RPC responses + Control events)
+    // 2. Spawn dedicated batched outbound writer task wrapped in a drop-abort guard so
+    //    cancelling/aborting `handle_stream` (e.g. QUIC stream reset or shutdown) never leaks it.
+    struct WriterAbortGuard(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for WriterAbortGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+
     let (resp_tx, resp_rx) = mpsc::channel::<WireFrame>(PER_CONN_OUTBOUND_QUEUE);
     let (writer_closed_tx, mut writer_closed_rx) = watch::channel(false);
     let writer_state = Arc::clone(&state);
-    let writer_handle = tokio::spawn(async move {
+    let writer_session_metrics = Arc::clone(&session_metrics);
+    let mut writer_guard = WriterAbortGuard(Some(tokio::spawn(async move {
         struct WriterClosedGuard(watch::Sender<bool>);
         impl Drop for WriterClosedGuard {
             fn drop(&mut self) {
@@ -368,8 +626,16 @@ async fn handle_connection(
             }
         }
         let _closed_guard = WriterClosedGuard(writer_closed_tx);
-        run_writer_task(writer, resp_rx, control_evts, writer_state, use_lz4).await;
-    });
+        run_writer_task(
+            writer,
+            resp_rx,
+            control_evts,
+            writer_state,
+            writer_session_metrics,
+            use_lz4,
+        )
+        .await;
+    })));
 
     // 3. Pipelined reader loop: never blocks on request execution!
     let conn_sem = Arc::new(Semaphore::new(PER_CONN_INFLIGHT));
@@ -425,8 +691,23 @@ async fn handle_connection(
             }
         };
 
+        if let Some(ref get_peer) = live_peer_fn {
+            session_metrics.update_peer_addr(get_peer());
+        }
+
         let req_id = frame.header.req_id;
         let op = frame.header.op;
+        // A15: Count eligible received wire bytes right after reading the frame (before decode)
+        // so malformed/rejected non-heartbeat frames still reflect real network ingress.
+        if !matches!(
+            op,
+            OpCode::Ping | OpCode::Pong | OpCode::Hello | OpCode::HelloAck | OpCode::ListTargets
+        ) {
+            let wire_rx = (frame.payload.len() + FRAME_HEADER_LEN) as u64;
+            state.metrics.record_rx_bytes(wire_rx);
+            session_metrics.record_rx_bytes(wire_rx);
+        }
+
         let request = match DecodedFrame::decode(&frame) {
             Ok(DecodedFrame::Request { request, .. }) => request,
             Ok(_) => {
@@ -508,6 +789,10 @@ async fn handle_connection(
             break;
         };
 
+        // A15: Record operation IOPS only after successful decode and admission.
+        state.metrics.record_op(op);
+        session_metrics.record_op(op);
+
         // Reuses the already-looked-up `Arc<CachedFile>` without a second `fd_cache` lookup!
         if can_try_inline {
             if let Some(inline_target) = try_admit_inline_fast(&state, &request) {
@@ -555,12 +840,20 @@ async fn handle_connection(
         });
     }
 
-    // Stop queuing new events for this Control session immediately, then let writer finish draining
+    // Stop queuing new events for this Control session immediately, then drain or abort writer.
     if channel_kind == ChannelKind::Control {
         hub.remove_session(session_id);
     }
     drop(resp_tx);
-    let _ = writer_handle.await;
+    if read_err.is_some() {
+        // Stream errored/reset: abort writer immediately instead of blocking on dead peer
+        drop(writer_guard);
+    } else if let Some(ref mut h) = writer_guard.0 {
+        if tokio::time::timeout(Duration::from_secs(2), h).await.is_ok() {
+            writer_guard.0 = None;
+        }
+        // On timeout or cancellation mid-await, WriterAbortGuard::drop aborts `h` immediately.
+    }
 
     match read_err {
         Some(e) => Err(e),
@@ -633,65 +926,6 @@ fn try_admit_inline_fast(state: &ServerState, req: &Request) -> Option<InlineFas
         }
         _ => None,
     }
-}
-
-/// Checks a single 128-byte sample window for ASCII text, zero-runs, adjacent repeats, or
-/// 4-byte structured binary repeats. False positive rate on uniform random data is `< 1e-4`.
-#[inline]
-fn window_looks_compressible(sample: &[u8]) -> bool {
-    debug_assert!(sample.len() >= 128);
-    let win = &sample[..128];
-    let mut ascii = 0u32;
-    let mut zeros = 0u32;
-    let mut adj_eq = 0u32;
-    let mut stride4_eq = 0u32;
-    let mut prev = win[0];
-    for (i, &b) in win.iter().enumerate() {
-        if b < 128 {
-            ascii += 1;
-        }
-        if b == 0 {
-            zeros += 1;
-        }
-        if i > 0 && b == prev {
-            adj_eq += 1;
-        }
-        if i >= 4 && b == win[i - 4] {
-            stride4_eq += 1;
-        }
-        prev = b;
-    }
-    ascii >= 100 || zeros >= 16 || adj_eq >= 6 || stride4_eq >= 6
-}
-
-/// Multi-window compressibility sniff (up to 4 spaced 128-byte windows across any payload size)
-/// so incompressible random/encrypted/media reads of ANY size skip LZ4 scan & temp allocation.
-#[inline]
-fn looks_compressible_any_len(data: &[u8]) -> bool {
-    let len = data.len();
-    if len < 128 {
-        return false;
-    }
-    if len < 256 {
-        return window_looks_compressible(&data[..128]);
-    }
-    if len < 512 {
-        return window_looks_compressible(&data[..128])
-            || window_looks_compressible(&data[len - 128..]);
-    }
-    let span = len - 128;
-    let offsets = [0, span / 3, (span * 2) / 3, span];
-    for off in offsets {
-        if window_looks_compressible(&data[off..off + 128]) {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-pub(crate) fn looks_compressible_slice(data: &[u8]) -> bool {
-    data.len() >= 256 && looks_compressible_any_len(data)
 }
 
 /// Samples actual file bytes across up to 8 spaced `DirPackEntry` payloads (ignoring wire
@@ -854,11 +1088,24 @@ async fn flush_timed<W: tokio::io::AsyncWrite + Unpin>(bw: &mut BufWriter<W>) ->
     )
 }
 
-async fn run_writer_task(
-    write_half: tokio::net::tcp::OwnedWriteHalf,
+#[inline]
+fn countable_tx_wire_bytes(frame: &WireFrame) -> u64 {
+    if matches!(
+        frame.header.op,
+        OpCode::Ping | OpCode::Pong | OpCode::Hello | OpCode::HelloAck | OpCode::ListTargets
+    ) {
+        0
+    } else {
+        (frame.payload.len() + FRAME_HEADER_LEN) as u64
+    }
+}
+
+async fn run_writer_task<W: AsyncWrite + Unpin>(
+    write_half: W,
     mut resp_rx: mpsc::Receiver<WireFrame>,
     mut control_evts: Option<(mpsc::Receiver<ServerEvent>, Arc<AtomicBool>)>,
     state: Arc<ServerState>,
+    session_metrics: Arc<SessionMetrics>,
     use_lz4: bool,
 ) {
     let mut bw = BufWriter::with_capacity(WRITER_BUF_CAP, write_half);
@@ -874,7 +1121,12 @@ async fn run_writer_task(
                 });
                 if let Ok(wf) = ev.encode_frame(false) {
                     if !write_frame_timed(&wf, &mut bw).await || !flush_timed(&mut bw).await {
-                        return;
+                        break;
+                    }
+                    let tx_bytes = countable_tx_wire_bytes(&wf);
+                    if tx_bytes > 0 {
+                        state.metrics.record_tx(tx_bytes);
+                        session_metrics.record_tx(tx_bytes);
                     }
                 }
             }
@@ -888,7 +1140,7 @@ async fn run_writer_task(
                     maybe_resp = resp_rx.recv() => {
                         match maybe_resp {
                             Some(wf) => wf,
-                            None => return, // Reader closed -> tear down connection
+                            None => break, // Reader closed -> tear down connection
                         }
                     }
                     maybe_evt = evt_rx.recv() => {
@@ -907,33 +1159,42 @@ async fn run_writer_task(
             }
             None => match resp_rx.recv().await {
                 Some(wf) => wf,
-                None => return,
+                None => break,
             },
         };
 
-        let mut batch_bytes = first.payload.len() + 24;
+        // A7: Accumulate countable TX bytes for this batch and record them ONLY AFTER
+        // `flush_timed(&mut bw).await` succeeds so discarded buffered bytes are never counted.
+        let mut batch_bytes = first.payload.len() + FRAME_HEADER_LEN;
+        let mut batch_countable_tx_bytes = countable_tx_wire_bytes(&first);
         if !write_frame_timed(&first, &mut bw).await {
-            return;
+            break;
         }
 
         // 3. Opportunistically coalesce any already-ready frames without waiting
         let mut batched = 1usize;
         while batched < WRITER_MAX_BATCH_FRAMES && batch_bytes < WRITER_BUF_CAP {
             if let Ok(next_resp) = resp_rx.try_recv() {
-                batch_bytes += next_resp.payload.len() + 24;
+                batch_bytes += next_resp.payload.len() + FRAME_HEADER_LEN;
                 if !write_frame_timed(&next_resp, &mut bw).await {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), bw.shutdown()).await;
                     return;
                 }
+                batch_countable_tx_bytes =
+                    batch_countable_tx_bytes.saturating_add(countable_tx_wire_bytes(&next_resp));
                 batched += 1;
                 continue;
             }
             if let Some((ref mut evt_rx, _)) = control_evts {
                 if let Ok(next_ev) = evt_rx.try_recv() {
                     if let Ok(wf) = next_ev.encode_frame(use_lz4) {
-                        batch_bytes += wf.payload.len() + 24;
+                        batch_bytes += wf.payload.len() + FRAME_HEADER_LEN;
                         if !write_frame_timed(&wf, &mut bw).await {
+                            let _ = tokio::time::timeout(Duration::from_secs(1), bw.shutdown()).await;
                             return;
                         }
+                        batch_countable_tx_bytes =
+                            batch_countable_tx_bytes.saturating_add(countable_tx_wire_bytes(&wf));
                         batched += 1;
                         continue;
                     }
@@ -943,9 +1204,14 @@ async fn run_writer_task(
         }
 
         if !flush_timed(&mut bw).await {
-            return;
+            break;
+        }
+        if batch_countable_tx_bytes > 0 {
+            state.metrics.record_tx(batch_countable_tx_bytes);
+            session_metrics.record_tx(batch_countable_tx_bytes);
         }
     }
+    let _ = tokio::time::timeout(Duration::from_secs(1), bw.shutdown()).await;
 }
 
 #[cfg(test)]
@@ -1016,6 +1282,59 @@ mod tests {
         assert!(
             looks_compressible_dir_pack(&text_entries),
             "text DirPack must enable LZ4"
+        );
+    }
+
+    #[test]
+    fn auth_rate_limiter_atomic_check_and_never_evicts_active_bans() {
+        use std::net::Ipv4Addr;
+
+        let limiter = AuthRateLimiter::new();
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        for _ in 0..AUTH_MAX_FAILS_PER_IP {
+            assert_eq!(
+                limiter.check_and_verify(ip, || false),
+                AuthCheckResult::InvalidToken
+            );
+        }
+        // Once banned, even a valid token must be rejected atomically
+        assert_eq!(
+            limiter.check_and_verify(ip, || true),
+            AuthCheckResult::RateLimited
+        );
+        assert!(limiter.is_blocked(ip));
+
+        // Fill table to capacity (4096) with active bans
+        let limiter2 = AuthRateLimiter::new();
+        for idx in 0..AUTH_TRACKER_MAX_IPS as u32 {
+            let a = IpAddr::V4(Ipv4Addr::new(
+                10,
+                ((idx >> 16) & 0xFF) as u8,
+                ((idx >> 8) & 0xFF) as u8,
+                (idx & 0xFF) as u8,
+            ));
+            for _ in 0..AUTH_MAX_FAILS_PER_IP {
+                limiter2.record_failure(a);
+            }
+        }
+        let first_banned = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0));
+        assert!(limiter2.is_blocked(first_banned));
+
+        // Overflow IP fails AUTH_MAX_FAILS_PER_IP times: must NEVER evict active bans and must rate-limit overflow
+        let overflow_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        for _ in 0..AUTH_MAX_FAILS_PER_IP {
+            assert_eq!(
+                limiter2.check_and_verify(overflow_ip, || false),
+                AuthCheckResult::InvalidToken
+            );
+        }
+        assert!(
+            limiter2.is_blocked(first_banned),
+            "active ban must never be evicted at map capacity"
+        );
+        assert_eq!(
+            limiter2.check_and_verify(overflow_ip, || true),
+            AuthCheckResult::RateLimited
         );
     }
 }

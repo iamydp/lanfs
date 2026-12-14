@@ -2029,3 +2029,292 @@ async fn security_audit_m2_m3_m5_m7_and_wire_compressibility() {
 
     srv.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_status_socket_reports_mounts_client_ips_bandwidth_iops_and_cli_binary() {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_desktop = tmp.path().join("desktop");
+    let dir_hdd = tmp.path().join("hdd");
+    let sock_dir = tmp.path().join("run");
+    std::fs::create_dir_all(&dir_desktop).unwrap();
+    std::fs::create_dir_all(&dir_hdd).unwrap();
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir_hdd.join("movie.bin"), vec![0x42u8; 64 * 1024]).unwrap();
+
+    let sock_path = sock_dir.join("admin.sock");
+    let mut targets = BTreeMap::new();
+    targets.insert(
+        "desktop".to_string(),
+        TargetConfig {
+            path: dir_desktop.clone(),
+            description: "Ubuntu Desktop".to_string(),
+            read_only: false,
+            uid: None,
+            gid: None,
+        },
+    );
+    targets.insert(
+        "hdd".to_string(),
+        TargetConfig {
+            path: dir_hdd.clone(),
+            description: "Secondary HDD".to_string(),
+            read_only: true,
+            uid: None,
+            gid: None,
+        },
+    );
+
+    let srv = LanFsServer::start(ServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        quic_enabled: true,
+        quic_bind: Some("127.0.0.1:0".to_string()),
+        admin_socket: Some(sock_path.clone()),
+        admin_socket_mode: 0o600,
+        token: Some("top-secret-token".to_string()),
+        io_threads: 4,
+        fd_cache_capacity: 64,
+        watcher: WatcherMode::Off,
+        sync_mode: SyncMode::Relaxed,
+        targets: targets.clone(),
+        default_target: "desktop".to_string(),
+        ..ServerConfig::default()
+    })
+    .await
+    .expect("start server with admin socket");
+
+    assert_eq!(srv.admin_socket_path.as_deref(), Some(sock_path.as_path()));
+
+    // Refuses to clobber a live daemon's admin socket (AddrInUse)
+    let dup_err = LanFsServer::start(ServerConfig {
+        bind: "127.0.0.1:0".to_string(),
+        admin_socket: Some(sock_path.clone()),
+        admin_socket_mode: 0o600,
+        watcher: WatcherMode::Off,
+        targets: targets.clone(),
+        default_target: "desktop".to_string(),
+        ..ServerConfig::default()
+    })
+    .await
+    .err()
+    .expect("live admin socket must reject second server");
+    assert_eq!(dup_err.kind(), std::io::ErrorKind::AddrInUse);
+
+    // Connect client 1 to `desktop` (Control + 2 Data lanes) and perform real Write + Read + Stat
+    let mut c1_ctrl = TestClient::connect(srv.local_addr).await;
+    let ack1 = c1_ctrl.hello_control_target("top-secret-token", "desktop").await;
+    let mut c1_d1 = TestClient::connect(srv.local_addr).await;
+    c1_d1.hello_data(ack1.session_id, "top-secret-token").await;
+    let mut c1_d2 = TestClient::connect(srv.local_addr).await;
+    c1_d2.hello_data(ack1.session_id, "top-secret-token").await;
+
+    let created_fid = match c1_ctrl
+        .rpc(Request::Create(CreateReq {
+            parent_fid: ROOT_FID,
+            name: "payload.bin".into(),
+            is_dir: false,
+            mode: 0o644,
+            truncate: true,
+            exclusive: false,
+        }))
+        .await
+        .unwrap()
+    {
+        Response::Create(r) => r.entry.fid,
+        other => panic!("unexpected {other:?}"),
+    };
+    let mut rng = 0xD1B5_4A32_D192_ED03u64;
+    let mut blob = vec![0u8; 128 * 1024];
+    for b in &mut blob {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        *b = (rng & 0xFF) as u8;
+    }
+    c1_d1
+        .rpc(Request::PWrite(PWriteReq {
+            fid: created_fid,
+            offset: 0,
+            flags: pwrite_flags::NONE,
+            data: blob.clone(),
+        }))
+        .await
+        .unwrap();
+    c1_d2
+        .rpc(Request::PRead(PReadReq {
+            fid: created_fid,
+            offset: 0,
+            len: blob.len() as u32,
+        }))
+        .await
+        .unwrap();
+    c1_ctrl
+        .rpc(Request::Stat(StatReq { fid: created_fid }))
+        .await
+        .unwrap();
+
+    // Connect client 2 to read-only `hdd` (Control + 1 Data lane) and read movie.bin
+    let mut c2_ctrl = TestClient::connect(srv.local_addr).await;
+    let ack2 = c2_ctrl.hello_control_target("top-secret-token", "hdd").await;
+    let mut c2_d1 = TestClient::connect(srv.local_addr).await;
+    c2_d1.hello_data(ack2.session_id, "top-secret-token").await;
+    let hdd_fid = match c2_ctrl
+        .rpc(Request::Lookup(LookupReq {
+            parent_fid: ROOT_FID,
+            name: "movie.bin".into(),
+        }))
+        .await
+        .unwrap()
+    {
+        Response::Lookup(r) => r.entry.fid,
+        other => panic!("unexpected {other:?}"),
+    };
+    c2_d1
+        .rpc(Request::PRead(PReadReq {
+            fid: hdd_fid,
+            offset: 0,
+            len: 64 * 1024,
+        }))
+        .await
+        .unwrap();
+
+    // Force a metrics tick so rolling 1-second bandwidth & IOPS rates are populated deterministically
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    srv.hub.tick_metrics();
+
+    // 1. Unknown/mutating command must be rejected on read-only admin socket
+    {
+        let mut s = StdUnixStream::connect(&sock_path).unwrap();
+        s.write_all(b"SHUTDOWN\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("unsupported command"), "got: {resp}");
+    }
+
+    // 2. Raw STATUS JSON never leaks auth token and reports exact mounts, IPs, BW, IOPS, lanes
+    let raw_json = {
+        let mut s = StdUnixStream::connect(&sock_path).unwrap();
+        s.write_all(b"STATUS\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+    assert!(
+        !raw_json.contains("top-secret-token"),
+        "admin status must never leak auth token"
+    );
+    let snap: lanfs_server::ServerStatusSnapshot = serde_json::from_str(raw_json.trim()).unwrap();
+    assert_eq!(snap.total_sessions, 2);
+    assert_eq!(snap.unique_client_ips, 1);
+    assert!(snap.auth_enabled);
+    assert!(snap.quic_bind.is_some());
+    assert!(snap.quic_cert_sha256.is_some());
+    assert!(snap.total_tx_bps > 0 && snap.total_rx_bps > 0);
+    assert!(snap.total_read_iops > 0 && snap.total_write_iops > 0);
+
+    let t_desktop = snap.targets.iter().find(|t| t.name == "desktop").unwrap();
+    assert!(t_desktop.is_default);
+    assert_eq!(t_desktop.active_sessions, 1);
+    assert_eq!(t_desktop.client_ips, vec!["127.0.0.1".to_string()]);
+    assert!(t_desktop.total_tx_bytes >= 128 * 1024);
+    assert!(t_desktop.total_rx_bytes >= 128 * 1024);
+    assert!(t_desktop.total_read_ops >= 1);
+    assert!(t_desktop.total_write_ops >= 2);
+    assert!(t_desktop.total_meta_ops >= 1);
+
+    let s_desktop = snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == ack1.session_id)
+        .unwrap();
+    assert_eq!(s_desktop.client_ip, "127.0.0.1");
+    assert_eq!(s_desktop.data_streams, 2);
+    assert_eq!(s_desktop.transport, lanfs_server::ClientTransport::Tcp);
+
+    let s_hdd = snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == ack2.session_id)
+        .unwrap();
+    assert_eq!(s_hdd.target, "hdd");
+    assert_eq!(s_hdd.data_streams, 1);
+
+    // 2b. Verify A9/A12 server-side STATUS <offset> <limit> pagination and strict first-'\n' framing
+    {
+        let mut s = StdUnixStream::connect(&sock_path).unwrap();
+        // Send trailing bytes after first '\n' in the same write -> server frames strictly at first '\n'
+        s.write_all(b"STATUS 0 1\nIGNORED_SECOND_LINE\n").unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let page1: lanfs_server::ServerStatusSnapshot = serde_json::from_str(resp.trim()).unwrap();
+        assert_eq!(page1.total_sessions, 2);
+        assert_eq!(page1.sessions_offset, 0);
+        assert_eq!(page1.sessions.len(), 1);
+        assert_eq!(page1.next_session_offset, Some(1));
+
+        let mut s2 = StdUnixStream::connect(&sock_path).unwrap();
+        s2.write_all(b"STATUS 1 1\n").unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        let page2: lanfs_server::ServerStatusSnapshot = serde_json::from_str(resp2.trim()).unwrap();
+        assert_eq!(page2.total_sessions, 2);
+        assert_eq!(page2.sessions_offset, 1);
+        assert_eq!(page2.sessions.len(), 1);
+        assert_eq!(page2.next_session_offset, None);
+        assert_ne!(page1.sessions[0].session_id, page2.sessions[0].session_id);
+    }
+
+    // 3. Execute actual `lanfs -status` CLI binary (human table + JSON modes)
+    let lanfs_bin = env!("CARGO_BIN_EXE_lanfs");
+    let out_human = Command::new(lanfs_bin)
+        .args(["-status", "--socket", sock_path.to_str().unwrap(), "--no-color"])
+        .output()
+        .expect("run lanfs -status");
+    assert!(
+        out_human.status.success(),
+        "lanfs -status failed: {}",
+        String::from_utf8_lossy(&out_human.stderr)
+    );
+    let stdout_human = String::from_utf8(out_human.stdout).unwrap();
+    assert!(stdout_human.contains("desktop*"), "missing desktop*: {stdout_human}");
+    assert!(stdout_human.contains("hdd"), "missing hdd: {stdout_human}");
+    assert!(stdout_human.contains("127.0.0.1"), "missing client IP: {stdout_human}");
+    assert!(stdout_human.contains("1+2"), "missing desktop 1+2 lanes: {stdout_human}");
+
+    let out_json = Command::new(lanfs_bin)
+        .args(["-status", "--socket", sock_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run lanfs -status --json");
+    assert!(out_json.status.success());
+    let parsed_cli: lanfs_server::ServerStatusSnapshot =
+        serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(parsed_cli.total_sessions, 2);
+
+    // 4. Drop client 2 -> active session count drops cleanly to 1
+    drop(c2_d1);
+    drop(c2_ctrl);
+    let mut dropped = false;
+    for _ in 0..40 {
+        if srv.hub.status_snapshot().total_sessions == 1 {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(dropped, "disconnected session should be removed promptly");
+
+    drop(c1_d1);
+    drop(c1_d2);
+    drop(c1_ctrl);
+    srv.shutdown().await;
+    assert!(
+        !sock_path.exists(),
+        "admin socket file must be cleanly unlinked on server shutdown"
+    );
+}

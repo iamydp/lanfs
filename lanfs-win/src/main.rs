@@ -4,7 +4,8 @@ mod app {
     use lanfs_win::client::LanClient;
     use lanfs_win::config::Config;
     use lanfs_win::fs::LanFs;
-    use lanfs_win::net::probe_list_targets;
+    use lanfs_win::net::probe_list_targets_with_transport;
+    use lanfs_win::quic::QuicClientOptions;
     use lanfs_win::stats::ClientState;
     use serde::Serialize;
     use std::ffi::OsStr;
@@ -159,9 +160,16 @@ mod app {
                     return 1;
                 }
             };
-            match rt.block_on(probe_list_targets(
+            let quic_opts = QuicClientOptions {
+                tls_fingerprint: cfg.tls_fingerprint.clone(),
+                tls_server_name: cfg.tls_server_name.clone(),
+                tls_insecure: cfg.tls_insecure,
+            };
+            match rt.block_on(probe_list_targets_with_transport(
                 &cfg.server,
                 &cfg.token,
+                cfg.transport,
+                &quic_opts,
                 Duration::from_millis(cfg.timeout_ms),
             )) {
                 Ok(resp) => {
@@ -222,6 +230,10 @@ mod app {
             server = %cfg.server,
             target = %cfg.target,
             mount = %mount_point,
+            network_profile = ?cfg.network_profile,
+            transport = ?cfg.transport,
+            tls_pinned = !cfg.tls_fingerprint.is_empty(),
+            tls_insecure = cfg.tls_insecure,
             data_conns = cfg.data_conns,
             cache_mode = ?cfg.cache_mode,
             ram_cache_mb = cfg.ram_cache_mb,
