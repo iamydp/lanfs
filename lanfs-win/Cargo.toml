@@ -1,0 +1,37 @@
+[package]
+name = "lanfs-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+lanfs-proto = { path = "../lanfs-proto" }
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+lru = "0.12"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = "0.5"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+winfsp = { version = "0.13", default-features = false, features = ["delayload", "notify"] }
+winfsp-sys = "0.12"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Console",
+] }
+widestring = "1"
+
+[build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload"] }

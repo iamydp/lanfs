@@ -1,0 +1,22 @@
+# Rust / Cargo build outputs & local overrides
+/target/
+**/target/
+/.cargo/config.toml
+
+# Binaries & archives
+*.exe
+*.pdb
+*.dll
+*.lib
+*.exp
+*.zip
+*.tar.gz
+
+# Python bytecode & local benchmark run logs
+__pycache__/
+*.py[cod]
+/bench/results/
+/bench/dataset_manifest*.json
+*.log
+*.tmp
+*.bak

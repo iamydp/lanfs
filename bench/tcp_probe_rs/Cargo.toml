@@ -1,0 +1,10 @@
+[package]
+name = "tcp_probe"
+version = "0.1.0"
+edition = "2021"
+
+# standalone: not a member of the lanfs workspace
+[workspace]
+
+[profile.release]
+opt-level = 3

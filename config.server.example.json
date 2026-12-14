@@ -1,0 +1,27 @@
+{
+  "_comment": "LanFS Server Configuration (Mode A: transparent native Linux directory exports). Deploy to /etc/lanfs/config.json (chmod 0640 root:root) and run: lanfs-server --config /etc/lanfs/config.json. Set a strong random 'token' (recommended) OR explicitly set 'allow_unauthenticated': true with 'token': '' for trusted private LANs; non-loopback binds refuse empty/placeholder tokens by default.",
+  "bind": "0.0.0.0:7700",
+  "token": "REPLACE_WITH_STRONG_RANDOM_TOKEN",
+  "allow_unauthenticated": false,
+  "io_threads": 16,
+  "fd_cache": 4096,
+  "watcher": "auto",
+  "sync_mode": "relaxed",
+  "default_target": "desktop",
+  "targets": {
+    "desktop": {
+      "path": "/home/ubuntu/Desktop",
+      "description": "Ubuntu Desktop (Btrfs / NVMe SSD)",
+      "read_only": false,
+      "uid": 1000,
+      "gid": 1000
+    },
+    "hdd": {
+      "path": "/mnt/hdd",
+      "description": "Ubuntu Secondary HDD (ext4)",
+      "read_only": false,
+      "uid": 1000,
+      "gid": 1000
+    }
+  }
+}

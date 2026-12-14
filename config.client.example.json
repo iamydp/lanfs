@@ -1,0 +1,57 @@
+{
+  "_comment": "LanFS Windows 客户端配置文件示例 (实际路径: %APPDATA%\\LanFS\\config.json)",
+  "theme_mode": "system",
+  "minimize_to_tray": true,
+  "start_minimized": true,
+  "stats_interval_ms": 500,
+  "lanfs_win_path": "",
+  "defaults": {
+    "timeout_ms": 3000,
+    "data_conns": 6,
+    "cache_mode": "ram",
+    "ram_cache_mb": 256,
+    "cache_dir": "",
+    "disk_cache_mb": 0,
+    "dir_pack_max_kb": 32,
+    "file_info_timeout_ms": 1000,
+    "write_mode": "sync-close"
+  },
+  "mounts": [
+    {
+      "id": "ubuntu-desktop",
+      "name": "Ubuntu Desktop (192.168.0.250)",
+      "server": "192.168.0.250:7700",
+      "target": "desktop",
+      "mount": "X:",
+      "token": "",
+      "auto_mount": true,
+      "timeout_ms": 3000,
+      "data_conns": 6,
+      "cache_mode": "ram",
+      "ram_cache_mb": 256,
+      "cache_dir": "",
+      "disk_cache_mb": 0,
+      "dir_pack_max_kb": 32,
+      "file_info_timeout_ms": 1000,
+      "write_mode": "sync-close"
+    },
+    {
+      "id": "ubuntu-hdd",
+      "name": "Ubuntu HDD (/mnt/hdd)",
+      "server": "192.168.0.250:7700",
+      "target": "hdd",
+      "mount": "W:",
+      "token": "",
+      "auto_mount": false,
+      "timeout_ms": 3000,
+      "data_conns": 6,
+      "cache_mode": "none",
+      "ram_cache_mb": 0,
+      "cache_dir": "",
+      "disk_cache_mb": 0,
+      "dir_pack_max_kb": 0,
+      "file_info_timeout_ms": 1000,
+      "write_mode": "sync-close"
+    }
+  ]
+}
